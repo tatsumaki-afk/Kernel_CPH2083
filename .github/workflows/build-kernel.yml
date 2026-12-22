@@ -33,9 +33,6 @@ jobs:
           git clone --depth=1 -b android-9.0.0_r48 \
             https://android.googlesource.com/platform/prebuilts/gcc/linux-x86/aarch64/aarch64-linux-android-4.9 \
             "$HOME/tc/gcc64"
-          ls -la "$HOME/tc/gcc64/bin/aarch64-linux-android-ld"
-          "$HOME/tc/clang/bin/clang" --version
-          "$HOME/tc/gcc64/bin/aarch64-linux-android-ld" --version
 
       - name: Build kernel (stock_19451_defconfig)
         run: |
@@ -47,6 +44,23 @@ jobs:
 
           mkdir -p out
           cp arch/arm64/configs/stock_19451_defconfig out/.config
+
+          python3 - << 'EOF'
+          from pathlib import Path
+          import re
+          cfg = Path("out/.config")
+          text = cfg.read_text()
+          def filter_lcm(m):
+              panels = m.group(1).split()
+              kept = [p for p in panels if Path(f"drivers/misc/mediatek/lcm/{p}/Makefile").exists()]
+              dropped = [p for p in panels if p not in kept]
+              print(f"LCM kept   : {' '.join(kept)}")
+              print(f"LCM dropped: {' '.join(dropped)}")
+              return f'CONFIG_CUSTOM_KERNEL_LCM="{" ".join(kept)}"'
+          text = re.sub(r'CONFIG_CUSTOM_KERNEL_LCM="([^"]*)"', filter_lcm, text)
+          cfg.write_text(text)
+          EOF
+
           make O=out olddefconfig
 
           make -j$(nproc) O=out \
