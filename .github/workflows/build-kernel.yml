@@ -17,52 +17,40 @@ jobs:
           ref: android-9
           fetch-depth: 1
 
-      - name: Install build dependencies
+      - name: Install minimal dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            bc bison build-essential ccache cpio curl flex git \
-            kmod libelf-dev libncurses5-dev libssl-dev python3 \
-            unzip zip gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi \
-            clang lld llvm
+            bc bison build-essential cpio curl flex git kmod \
+            libelf-dev libncurses5-dev libssl-dev python3 unzip zip \
+            gcc-arm-linux-gnueabi
 
-      - name: Fix __start_builtin_fw alignment
+      - name: Download exact stock toolchain (Clang 6.0.2 r316199 + GCC 4.9)
         run: |
-          python3 - << 'EOF'
-          from pathlib import Path
-          for p in [Path("include/asm-generic/vmlinux.lds.h"), Path("arch/arm64/kernel/vmlinux.lds.S")]:
-              if not p.exists():
-                  continue
-              text = p.read_text()
-              if "__start_builtin_fw" not in text:
-                  continue
-              lines = text.splitlines(keepends=True)
-              new_lines = []
-              changed = False
-              for line in lines:
-                  if "__start_builtin_fw" in line and "ALIGN(8)" not in line:
-                      stripped = line.rstrip("\r\n")
-                      end_bs = " \\" if stripped.endswith("\\") else ""
-                      new_lines.append(f"\t\t. = ALIGN(8);{end_bs}\n")
-                      changed = True
-                  new_lines.append(line)
-              if changed:
-                  p.write_text("".join(new_lines))
-                  print(f"Patched {p}")
-          EOF
-          grep -n -C 2 "__start_builtin_fw" include/asm-generic/vmlinux.lds.h arch/arm64/kernel/vmlinux.lds.S || true
+          mkdir -p "$HOME/tc/clang"
+          curl -fsSL "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/android-9.0.0_r48/clang-4691093.tar.gz" \
+            | tar -xz -C "$HOME/tc/clang"
+          git clone --depth=1 \
+            https://android.googlesource.com/platform/prebuilts/gcc/linux-x86/aarch64/aarch64-linux-android-4.9 \
+            "$HOME/tc/gcc64"
 
-      - name: Build kernel (oppo6765_19451_defconfig)
+      - name: Build kernel (stock_19451_defconfig)
         run: |
+          export PATH="$HOME/tc/clang/bin:$HOME/tc/gcc64/bin:$PATH"
           export ARCH=arm64
           export SUBARCH=arm64
-          make O=out oppo6765_19451_defconfig
+          export KBUILD_BUILD_USER=tatsumaki
+          export KBUILD_BUILD_HOST=github
+
+          mkdir -p out
+          cp arch/arm64/configs/stock_19451_defconfig out/.config
+          make O=out olddefconfig
+
           make -j$(nproc) O=out \
             CC=clang \
             CLANG_TRIPLE=aarch64-linux-gnu- \
-            CROSS_COMPILE=aarch64-linux-gnu- \
+            CROSS_COMPILE=aarch64-linux-android- \
             CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
-            KCFLAGS="-fno-builtin-bcmp -fno-builtin-stpcpy -gdwarf-4" \
             Image.gz-dtb
 
       - name: Upload Image.gz-dtb
