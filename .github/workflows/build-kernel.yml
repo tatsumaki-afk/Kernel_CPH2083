@@ -22,8 +22,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             bc bison build-essential cpio curl flex git kmod \
-            libelf-dev libncurses5-dev libssl-dev python3 unzip zip \
-            gcc-arm-linux-gnueabi
+            libelf-dev libncurses5 libncurses5-dev libtinfo5 \
+            libssl-dev python3 unzip zip gcc-arm-linux-gnueabi
 
       - name: Download exact stock toolchain (Clang 6.0.2 r316199 + GCC 4.9)
         run: |
