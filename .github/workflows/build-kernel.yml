@@ -26,6 +26,32 @@ jobs:
             unzip zip gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi \
             clang lld llvm
 
+      - name: Fix __start_builtin_fw alignment
+        run: |
+          python3 - << 'EOF'
+          from pathlib import Path
+          for p in [Path("include/asm-generic/vmlinux.lds.h"), Path("arch/arm64/kernel/vmlinux.lds.S")]:
+              if not p.exists():
+                  continue
+              text = p.read_text()
+              if "__start_builtin_fw" not in text:
+                  continue
+              lines = text.splitlines(keepends=True)
+              new_lines = []
+              changed = False
+              for line in lines:
+                  if "__start_builtin_fw" in line and "ALIGN(8)" not in line:
+                      stripped = line.rstrip("\r\n")
+                      end_bs = " \\" if stripped.endswith("\\") else ""
+                      new_lines.append(f"\t\t. = ALIGN(8);{end_bs}\n")
+                      changed = True
+                  new_lines.append(line)
+              if changed:
+                  p.write_text("".join(new_lines))
+                  print(f"Patched {p}")
+          EOF
+          grep -n -C 2 "__start_builtin_fw" include/asm-generic/vmlinux.lds.h arch/arm64/kernel/vmlinux.lds.S || true
+
       - name: Build kernel (oppo6765_19451_defconfig)
         run: |
           export ARCH=arm64
