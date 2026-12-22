@@ -1,0 +1,41 @@
+name: Build Kernel CPH2083 (19451)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+        with:
+          ref: android-9
+          fetch-depth: 1
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential ccache cpio curl flex git \
+            kmod libelf-dev libncurses5-dev libssl-dev python3 \
+            unzip zip gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi clang lld
+
+      - name: Build kernel (oppo6765_19451_defconfig)
+        run: |
+          export ARCH=arm64
+          export SUBARCH=arm64
+          make O=out oppo6765_19451_defconfig
+          make -j$(nproc) O=out \
+            CC=clang \
+            CLANG_TRIPLE=aarch64-linux-gnu- \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+            Image.gz-dtb
+
+      - name: Upload Image.gz-dtb
+        uses: actions/upload-artifact@v4
+        with:
+          name: CPH2083-Image-gz-dtb
+          path: out/arch/arm64/boot/Image.gz-dtb
+          if-no-files-found: error
