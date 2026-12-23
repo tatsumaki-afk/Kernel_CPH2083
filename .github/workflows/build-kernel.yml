@@ -101,11 +101,22 @@ jobs:
           open(defcfg, "w").write(txt2)
           EOF
 
-      - name: Patch drivers/input/touchscreen/touch.c for HUAXIANB & HUAXIAN
+      - name: Patch drivers/input/touchscreen/touch.c with built-in HUAXIANB firmware
         run: |
           python3 - << 'EOF'
+          import os
+
+          fw_h = "drivers/input/touchscreen/FW_19451_NT36525B_HUAXIANB.h"
+          assert os.path.isfile(fw_h), f"File belum di-upload: {fw_h}"
+
           p = "drivers/input/touchscreen/touch.c"
           txt = open(p, "r").read()
+
+          # 0. Include header firmware built-in
+          old_inc = '#include "touch.h"\n'
+          new_inc = '#include "touch.h"\n#include "FW_19451_NT36525B_HUAXIANB.h"\n'
+          assert old_inc in txt, "old_inc tidak ditemukan"
+          txt = txt.replace(old_inc, new_inc, 1)
 
           # 1. Tambah enum nt36525b_huaxian & nt36525b_huaxianb ke TP_USED_INDEX
           old_enum = "    nt36525b_hlt,\n"
@@ -143,8 +154,24 @@ jobs:
           assert old_vendor in txt, "old_vendor tidak ditemukan"
           txt = txt.replace(old_vendor, new_vendor, 1)
 
+          # 4. Pasang built-in firmware_headfile untuk nt36525b_huaxianb & nt36525b_huaxian
+          old_fw = '    }else {\n        panel_data->firmware_headfile.firmware_data = NULL;\n'
+          new_fw = (
+              '    } else if (tp_used_index == nt36525b_huaxianb) {\n'
+              '        memcpy(panel_data->manufacture_info.version, "FA206BH", 7);\n'
+              '        panel_data->firmware_headfile.firmware_data = FW_19451_NT36525B_HUAXIANB;\n'
+              '        panel_data->firmware_headfile.firmware_size = sizeof(FW_19451_NT36525B_HUAXIANB);\n'
+              '    } else if (tp_used_index == nt36525b_huaxian) {\n'
+              '        memcpy(panel_data->manufacture_info.version, "FA206HX", 7);\n'
+              '        panel_data->firmware_headfile.firmware_data = FW_19451_NT36525B_HUAXIANB;\n'
+              '        panel_data->firmware_headfile.firmware_size = sizeof(FW_19451_NT36525B_HUAXIANB);\n'
+              + old_fw
+          )
+          assert old_fw in txt, "old_fw tidak ditemukan"
+          txt = txt.replace(old_fw, new_fw, 1)
+
           open(p, "w").write(txt)
-          print("OK! touch.c patched cleanly for HUAXIANB & HUAXIAN")
+          print("OK! touch.c patched with built-in FW_19451_NT36525B_HUAXIANB (118,992 B)")
           EOF
 
       - name: Compile kernel
