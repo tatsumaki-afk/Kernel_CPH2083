@@ -1,78 +1,136 @@
-name: Build Kernel CPH2083 (19451)
+name: Build Kernel CPH2083 (Stock Toolchain)
 
 on:
   workflow_dispatch:
-  push:
-    branches:
-      - android-9
 
 jobs:
   build:
     runs-on: ubuntu-22.04
 
     steps:
-      - name: Checkout source
+      - name: Checkout kernel source
         uses: actions/checkout@v4
         with:
           ref: android-9
           fetch-depth: 1
 
-      - name: Install minimal dependencies
+      - name: Install build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            bc bison build-essential cpio curl flex git kmod \
-            libelf-dev libncurses5 libncurses5-dev libtinfo5 \
-            libssl-dev python3 unzip zip gcc-arm-linux-gnueabi
+            bc bison build-essential ccache cpio curl flex git \
+            libelf-dev libncurses5 libncurses5-dev libssl-dev libtinfo5 \
+            lzop python3 rsync zip zlib1g-dev
 
-      - name: Download exact stock toolchain (Clang 6.0.2 r316199 + GCC 4.9)
+      - name: Download exact stock toolchain (Clang 4691093 + GCC 4.9)
         run: |
-          mkdir -p "$HOME/tc/clang"
-          curl -fsSL "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/android-9.0.0_r48/clang-4691093.tar.gz" \
-            | tar -xz -C "$HOME/tc/clang"
+          mkdir -p "$HOME/toolchains/clang-4691093"
+          curl -sSL "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/android-9.0.0_r48/clang-4691093.tar.gz" \
+            | tar -xz -C "$HOME/toolchains/clang-4691093"
           git clone --depth=1 -b android-9.0.0_r48 \
             https://android.googlesource.com/platform/prebuilts/gcc/linux-x86/aarch64/aarch64-linux-android-4.9 \
-            "$HOME/tc/gcc64"
+            "$HOME/toolchains/aarch64-linux-android-4.9"
+          "$HOME/toolchains/clang-4691093/bin/clang" --version
+          "$HOME/toolchains/aarch64-linux-android-4.9/bin/aarch64-linux-android-gcc" --version
 
-      - name: Build kernel (stock_19451_defconfig)
+      - name: Patch missing nt36525b_huaxianB LCM and filter CONFIG_CUSTOM_KERNEL_LCM
         run: |
-          export PATH="$HOME/tc/clang/bin:$HOME/tc/gcc64/bin:$PATH"
+          python3 - << 'EOF'
+          import os, re, shutil, glob
+
+          lcm_dir = "drivers/misc/mediatek/lcm"
+          target = "nt36525b_huaxianB_hdp_dsi_vdo"
+          target_path = os.path.join(lcm_dir, target)
+          fallback_src = os.path.join(lcm_dir, "nt36525b_huaxian_hdp_dsi_vdo")
+
+          print("=== Folder nt36525b* di repo ===")
+          for p in sorted(glob.glob(os.path.join(lcm_dir, "*nt36525b*"))):
+              print(" ", p)
+
+          if not os.path.isdir(target_path):
+              case_match = None
+              for d in os.listdir(lcm_dir):
+                  if d.lower() == target.lower() and os.path.isdir(os.path.join(lcm_dir, d)):
+                      case_match = os.path.join(lcm_dir, d)
+                      break
+              if case_match:
+                  print(f"Rename case-mismatch: {case_match} -> {target_path}")
+                  shutil.copytree(case_match, target_path)
+                  for f in glob.glob(os.path.join(target_path, "*")):
+                      if os.path.isfile(f):
+                          txt = open(f, "r", errors="replace").read()
+                          txt = txt.replace(os.path.basename(case_match), target)
+                          open(f, "w").write(txt)
+              elif os.path.isdir(fallback_src):
+                  print(f"Clone dari {fallback_src} -> {target_path}")
+                  shutil.copytree(fallback_src, target_path)
+                  for fn in os.listdir(target_path):
+                      old_f = os.path.join(target_path, fn)
+                      if not os.path.isfile(old_f):
+                          continue
+                      txt = open(old_f, "r", errors="replace").read()
+                      txt = txt.replace("nt36525b_huaxian_hdp_dsi_vdo", target)
+                      new_fn = fn.replace("nt36525b_huaxian_hdp_dsi_vdo", target)
+                      new_f = os.path.join(target_path, new_fn)
+                      open(new_f, "w").write(txt)
+                      if new_f != old_f:
+                          os.remove(old_f)
+
+                  for lst in [
+                      os.path.join(lcm_dir, "mt65xx_lcm_list.c"),
+                      os.path.join(lcm_dir, "mt65xx_lcm_list.h"),
+                      os.path.join(lcm_dir, "inc/lcm_drv.h"),
+                  ]:
+                      if not os.path.isfile(lst):
+                          continue
+                      txt = open(lst, "r", errors="replace").read()
+                      if target in txt:
+                          continue
+                      if "nt36525b_huaxian_hdp_dsi_vdo" in txt:
+                          new_lines = []
+                          for line in txt.splitlines(True):
+                              new_lines.append(line)
+                              if "nt36525b_huaxian_hdp_dsi_vdo" in line:
+                                  new_lines.append(line.replace("nt36525b_huaxian_hdp_dsi_vdo", target))
+                          open(lst, "w").write("".join(new_lines))
+                          print(f"Registered {target} in {lst}")
+              else:
+                  print("PERINGATAN: nt36525b_huaxian_hdp_dsi_vdo juga tidak ditemukan!")
+
+          defcfg = "arch/arm64/configs/stock_19451_defconfig"
+          txt = open(defcfg, "r").read()
+          def filt(m):
+              panels = m.group(1).split()
+              kept = [p for p in panels if os.path.isfile(os.path.join(lcm_dir, p, "Makefile"))]
+              dropped = [p for p in panels if p not in kept]
+              print("LCM kept   :", " ".join(kept))
+              print("LCM dropped:", " ".join(dropped))
+              return f'CONFIG_CUSTOM_KERNEL_LCM="{" ".join(kept)}"'
+          txt2 = re.sub(r'CONFIG_CUSTOM_KERNEL_LCM="([^"]*)"', filt, txt)
+          open(defcfg, "w").write(txt2)
+          EOF
+
+      - name: Compile kernel
+        run: |
+          export PATH="$HOME/toolchains/clang-4691093/bin:$HOME/toolchains/aarch64-linux-android-4.9/bin:$PATH"
           export ARCH=arm64
           export SUBARCH=arm64
           export KBUILD_BUILD_USER=tatsumaki
           export KBUILD_BUILD_HOST=github
 
           mkdir -p out
-          cp arch/arm64/configs/stock_19451_defconfig out/.config
-
-          python3 - << 'EOF'
-          from pathlib import Path
-          import re
-          cfg = Path("out/.config")
-          text = cfg.read_text()
-          def filter_lcm(m):
-              panels = m.group(1).split()
-              kept = [p for p in panels if Path(f"drivers/misc/mediatek/lcm/{p}/Makefile").exists()]
-              dropped = [p for p in panels if p not in kept]
-              print(f"LCM kept   : {' '.join(kept)}")
-              print(f"LCM dropped: {' '.join(dropped)}")
-              return f'CONFIG_CUSTOM_KERNEL_LCM="{" ".join(kept)}"'
-          text = re.sub(r'CONFIG_CUSTOM_KERNEL_LCM="([^"]*)"', filter_lcm, text)
-          cfg.write_text(text)
-          EOF
-
-          make O=out olddefconfig
-
-          make -j$(nproc) O=out \
+          make O=out stock_19451_defconfig
+          make -j"$(nproc --all)" O=out \
             CC=clang \
             CLANG_TRIPLE=aarch64-linux-gnu- \
-            CROSS_COMPILE=aarch64-linux-android- \
-            CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
-            Image.gz-dtb
+            CROSS_COMPILE=aarch64-linux-android-
 
-      - name: Upload Image.gz-dtb
+          ls -lh out/arch/arm64/boot/Image.gz-dtb
+
+      - name: Upload Image.gz-dtb artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Image.gz-dtb-CPH2083-19451
-          path: out/arch/arm64/boot/Image.gz-dtb
-          if-no-files-found: error
+          name: Image.gz-dtb-CPH2083
+          path: |
+            out/arch/arm64/boot/Image.gz-dtb
+            out/.config
