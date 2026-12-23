@@ -101,54 +101,50 @@ jobs:
           open(defcfg, "w").write(txt2)
           EOF
 
-      - name: Patch drivers/input/touchscreen/touch.c for HUAXIANB
+      - name: Patch drivers/input/touchscreen/touch.c for HUAXIANB & HUAXIAN
         run: |
           python3 - << 'EOF'
-          import os, re
+          p = "drivers/input/touchscreen/touch.c"
+          txt = open(p, "r").read()
 
-          touch_c = "drivers/input/touchscreen/touch.c"
-          if not os.path.isfile(touch_c):
-              print("touch.c tidak ditemukan, mencari file dengan al2350...")
-              for dp, _, fns in os.walk("drivers/input/touchscreen"):
-                  for fn in fns:
-                      if fn.endswith((".c", ".h")):
-                          p = os.path.join(dp, fn)
-                          if "al2350" in open(p, "r", errors="replace").read():
-                              print("FOUND:", p)
-              raise SystemExit(0)
+          # 1. Tambah enum nt36525b_huaxian & nt36525b_huaxianb ke TP_USED_INDEX
+          old_enum = "    nt36525b_hlt,\n"
+          new_enum = "    nt36525b_hlt,\n    nt36525b_huaxian,\n    nt36525b_huaxianb,\n"
+          assert old_enum in txt, "old_enum tidak ditemukan"
+          txt = txt.replace(old_enum, new_enum, 1)
 
-          txt = open(touch_c, "r", errors="replace").read()
-          print("=== ISI drivers/input/touchscreen/touch.c ===")
-          for i, ln in enumerate(txt.splitlines(), 1):
-              print(f"{i:4d}: {ln}")
+          # 2. Tambah deteksi cmdline nt36525b_huaxianB_hdp_dsi_vdo & nt36525b_huaxian_hdp_dsi_vdo
+          old_match = '    if (strstr(saved_command_line, "nt36525b_hdp_dsi_vdo_hlt_al2350")) {\n'
+          new_match = (
+              '    if (strstr(saved_command_line, "nt36525b_huaxianB_hdp_dsi_vdo")) {\n'
+              '        g_tp_dev_vendor = TP_HLT;\n'
+              '        tp_used_index = nt36525b_huaxianb;\n'
+              '        return NT36525B;\n'
+              '    }\n\n'
+              '    if (strstr(saved_command_line, "nt36525b_huaxian_hdp_dsi_vdo")) {\n'
+              '        g_tp_dev_vendor = TP_HLT;\n'
+              '        tp_used_index = nt36525b_huaxian;\n'
+              '        return NT36525B;\n'
+              '    }\n\n'
+              + old_match
+          )
+          assert old_match in txt, "old_match tidak ditemukan"
+          txt = txt.replace(old_match, new_match, 1)
 
-          # Auto-patch: ganti atau tambah cabang nt36525b_hdp_dsi_vdo_hlt_al2350 -> juga kenal huaxianB
-          if "HUAXIANB" not in txt:
-              new_txt = txt
-              # 1. Jika ada list vendor name/enum berbasis DJN/HLT/NT36525B, tampilkan info
-              pat_str = r'if\s*\(\s*strstr\([^,]+,\s*"nt36525b_hdp_dsi_vdo_hlt_al2350"\)\s*\)'
-              m = re.search(pat_str, new_txt)
-              if m:
-                  print(f"\nFound strstr HLT match at: {m.group(0)}")
-              # Patch aman untuk memetakan nama panel & firmware ke HUAXIANB
-              # Tambahkan HUAXIANB pada pengecekan nt36525b_hdp_dsi_vdo_hlt_al2350 bila format standar Oppo
-              block_pat = r'(if\s*\(\s*strstr\(([^,]+),\s*"nt36525b_hdp_dsi_vdo_hlt_al2350"\)\s*\)\s*\{[^}]*\})'
-              bm = re.search(block_pat, new_txt, re.S)
-              if bm:
-                  orig_block = bm.group(1)
-                  var = bm.group(2).strip()
-                  hx_block = (
-                      f'if (strstr({var}, "nt36525b_huaxianB_hdp_dsi_vdo")) {{\n'
-                      f'        g_tp_dev_vendor = TP_HUAXIANB;\n'
-                      f'    }} else ' + orig_block
-                  )
-                  # Hanya patch jika symbol TP_HUAXIANB atau g_tp_dev_vendor ada
-                  if "g_tp_dev_vendor" in orig_block and "TP_HUAXIANB" in new_txt:
-                      new_txt = new_txt.replace(orig_block, hx_block, 1)
-                      open(touch_c, "w").write(new_txt)
-                      print("PATCHED touch.c with TP_HUAXIANB!")
-                  else:
-                      print("INFO: Struktur touch.c dicetak di atas — siap dibuat patch presisi dari log ini.")
+          # 3. Override vendor string agar fw_name -> FW_NF_NT36525B_HUAXIANB.bin
+          old_vendor = '    vendor = GET_TP_DEV_NAME(panel_data->tp_type);\n'
+          new_vendor = (
+              '    vendor = GET_TP_DEV_NAME(panel_data->tp_type);\n'
+              '    if (tp_used_index == nt36525b_huaxianb)\n'
+              '        vendor = "HUAXIANB";\n'
+              '    else if (tp_used_index == nt36525b_huaxian)\n'
+              '        vendor = "HUAXIAN";\n'
+          )
+          assert old_vendor in txt, "old_vendor tidak ditemukan"
+          txt = txt.replace(old_vendor, new_vendor, 1)
+
+          open(p, "w").write(txt)
+          print("OK! touch.c patched cleanly for HUAXIANB & HUAXIAN")
           EOF
 
       - name: Compile kernel
