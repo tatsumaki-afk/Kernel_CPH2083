@@ -50,7 +50,6 @@ jobs:
                       case_match = os.path.join(lcm_dir, d)
                       break
               if case_match:
-                  print(f"Rename case-mismatch: {case_match} -> {target_path}")
                   shutil.copytree(case_match, target_path)
                   for f in glob.glob(os.path.join(target_path, "*")):
                       if os.path.isfile(f):
@@ -58,7 +57,6 @@ jobs:
                           txt = txt.replace(os.path.basename(case_match), target)
                           open(f, "w").write(txt)
               elif os.path.isdir(fallback_src):
-                  print(f"Clone dari {fallback_src} -> {target_path}")
                   shutil.copytree(fallback_src, target_path)
                   for fn in os.listdir(target_path):
                       old_f = os.path.join(target_path, fn)
@@ -89,7 +87,6 @@ jobs:
                               if "nt36525b_huaxian_hdp_dsi_vdo" in line:
                                   new_lines.append(line.replace("nt36525b_huaxian_hdp_dsi_vdo", target))
                           open(lst, "w").write("".join(new_lines))
-                          print(f"Registered {target} in {lst}")
 
           defcfg = "arch/arm64/configs/stock_19451_defconfig"
           txt = open(defcfg, "r").read()
@@ -104,50 +101,54 @@ jobs:
           open(defcfg, "w").write(txt2)
           EOF
 
-      - name: Inspect and patch oppo_touchscreen for HUAXIANB (NT36525B noflash)
+      - name: Patch drivers/input/touchscreen/touch.c for HUAXIANB
         run: |
           python3 - << 'EOF'
           import os, re
 
-          tp_root = "drivers/input/touchscreen/oppo_touchscreen"
-          print("=== Audit referensi nt36525b / huaxian / 19451 di oppo_touchscreen ===")
-          matched_files = []
-          for dp, _, fns in os.walk(tp_root):
-              for fn in sorted(fns):
-                  if not fn.endswith((".c", ".h")):
-                      continue
-                  p = os.path.join(dp, fn)
-                  txt = open(p, "r", errors="replace").read()
-                  hits = []
-                  for idx, line in enumerate(txt.splitlines(), 1):
-                      low = line.lower()
-                      if any(k in low for k in ["huaxian", "al2350", "19451", "ili9881h_hdp_dsi_vdo_txd", "hx83102d_hdp_dsi_vdo_hlt"]):
-                          hits.append((idx, line.strip()))
-                  if hits:
-                      matched_files.append(p)
-                      print(f"\nFILE: {p}")
-                      for idx, ln in hits[:40]:
-                          print(f"  {idx}: {ln}")
+          touch_c = "drivers/input/touchscreen/touch.c"
+          if not os.path.isfile(touch_c):
+              print("touch.c tidak ditemukan, mencari file dengan al2350...")
+              for dp, _, fns in os.walk("drivers/input/touchscreen"):
+                  for fn in fns:
+                      if fn.endswith((".c", ".h")):
+                          p = os.path.join(dp, fn)
+                          if "al2350" in open(p, "r", errors="replace").read():
+                              print("FOUND:", p)
+              raise SystemExit(0)
 
-          # Auto-patch aman untuk mapping nama panel di strstr(saved_command_line, ...)
-          print("\n=== Auto-patch HUAXIANB ===")
-          for p in matched_files:
-              txt = open(p, "r", errors="replace").read()
-              if "nt36525b_huaxianB_hdp_dsi_vdo" in txt:
-                  print(f"  (sudah ada) {p}")
-                  continue
-              if "nt36525b_hdp_dsi_vdo_hlt_al2350" in txt:
-                  new_txt = txt
-                  # Tambah check saved_command_line agar nt36525b_huaxianB ikut terdeteksi ke driver NT36525B
-                  pat = r'(strstr\([^,]+,\s*"nt36525b_hdp_dsi_vdo_hlt_al2350"\))'
-                  if re.search(pat, new_txt):
-                      new_txt = re.sub(
-                          pat,
-                          r'(\1 || strstr(saved_command_line, "nt36525b_huaxianB_hdp_dsi_vdo") || strstr(saved_command_line, "nt36525b_huaxian_hdp_dsi_vdo"))',
-                          new_txt
-                      )
-                      open(p, "w").write(new_txt)
-                      print(f"  PATCHED strstr saved_command_line di {p}")
+          txt = open(touch_c, "r", errors="replace").read()
+          print("=== ISI drivers/input/touchscreen/touch.c ===")
+          for i, ln in enumerate(txt.splitlines(), 1):
+              print(f"{i:4d}: {ln}")
+
+          # Auto-patch: ganti atau tambah cabang nt36525b_hdp_dsi_vdo_hlt_al2350 -> juga kenal huaxianB
+          if "HUAXIANB" not in txt:
+              new_txt = txt
+              # 1. Jika ada list vendor name/enum berbasis DJN/HLT/NT36525B, tampilkan info
+              pat_str = r'if\s*\(\s*strstr\([^,]+,\s*"nt36525b_hdp_dsi_vdo_hlt_al2350"\)\s*\)'
+              m = re.search(pat_str, new_txt)
+              if m:
+                  print(f"\nFound strstr HLT match at: {m.group(0)}")
+              # Patch aman untuk memetakan nama panel & firmware ke HUAXIANB
+              # Tambahkan HUAXIANB pada pengecekan nt36525b_hdp_dsi_vdo_hlt_al2350 bila format standar Oppo
+              block_pat = r'(if\s*\(\s*strstr\(([^,]+),\s*"nt36525b_hdp_dsi_vdo_hlt_al2350"\)\s*\)\s*\{[^}]*\})'
+              bm = re.search(block_pat, new_txt, re.S)
+              if bm:
+                  orig_block = bm.group(1)
+                  var = bm.group(2).strip()
+                  hx_block = (
+                      f'if (strstr({var}, "nt36525b_huaxianB_hdp_dsi_vdo")) {{\n'
+                      f'        g_tp_dev_vendor = TP_HUAXIANB;\n'
+                      f'    }} else ' + orig_block
+                  )
+                  # Hanya patch jika symbol TP_HUAXIANB atau g_tp_dev_vendor ada
+                  if "g_tp_dev_vendor" in orig_block and "TP_HUAXIANB" in new_txt:
+                      new_txt = new_txt.replace(orig_block, hx_block, 1)
+                      open(touch_c, "w").write(new_txt)
+                      print("PATCHED touch.c with TP_HUAXIANB!")
+                  else:
+                      print("INFO: Struktur touch.c dicetak di atas — siap dibuat patch presisi dari log ini.")
           EOF
 
       - name: Compile kernel
