@@ -43,10 +43,6 @@ jobs:
           target_path = os.path.join(lcm_dir, target)
           fallback_src = os.path.join(lcm_dir, "nt36525b_huaxian_hdp_dsi_vdo")
 
-          print("=== Folder nt36525b* di repo ===")
-          for p in sorted(glob.glob(os.path.join(lcm_dir, "*nt36525b*"))):
-              print(" ", p)
-
           if not os.path.isdir(target_path):
               case_match = None
               for d in os.listdir(lcm_dir):
@@ -94,8 +90,6 @@ jobs:
                                   new_lines.append(line.replace("nt36525b_huaxian_hdp_dsi_vdo", target))
                           open(lst, "w").write("".join(new_lines))
                           print(f"Registered {target} in {lst}")
-              else:
-                  print("PERINGATAN: nt36525b_huaxian_hdp_dsi_vdo juga tidak ditemukan!")
 
           defcfg = "arch/arm64/configs/stock_19451_defconfig"
           txt = open(defcfg, "r").read()
@@ -108,6 +102,52 @@ jobs:
               return f'CONFIG_CUSTOM_KERNEL_LCM="{" ".join(kept)}"'
           txt2 = re.sub(r'CONFIG_CUSTOM_KERNEL_LCM="([^"]*)"', filt, txt)
           open(defcfg, "w").write(txt2)
+          EOF
+
+      - name: Inspect and patch oppo_touchscreen for HUAXIANB (NT36525B noflash)
+        run: |
+          python3 - << 'EOF'
+          import os, re
+
+          tp_root = "drivers/input/touchscreen/oppo_touchscreen"
+          print("=== Audit referensi nt36525b / huaxian / 19451 di oppo_touchscreen ===")
+          matched_files = []
+          for dp, _, fns in os.walk(tp_root):
+              for fn in sorted(fns):
+                  if not fn.endswith((".c", ".h")):
+                      continue
+                  p = os.path.join(dp, fn)
+                  txt = open(p, "r", errors="replace").read()
+                  hits = []
+                  for idx, line in enumerate(txt.splitlines(), 1):
+                      low = line.lower()
+                      if any(k in low for k in ["huaxian", "al2350", "19451", "ili9881h_hdp_dsi_vdo_txd", "hx83102d_hdp_dsi_vdo_hlt"]):
+                          hits.append((idx, line.strip()))
+                  if hits:
+                      matched_files.append(p)
+                      print(f"\nFILE: {p}")
+                      for idx, ln in hits[:40]:
+                          print(f"  {idx}: {ln}")
+
+          # Auto-patch aman untuk mapping nama panel di strstr(saved_command_line, ...)
+          print("\n=== Auto-patch HUAXIANB ===")
+          for p in matched_files:
+              txt = open(p, "r", errors="replace").read()
+              if "nt36525b_huaxianB_hdp_dsi_vdo" in txt:
+                  print(f"  (sudah ada) {p}")
+                  continue
+              if "nt36525b_hdp_dsi_vdo_hlt_al2350" in txt:
+                  new_txt = txt
+                  # Tambah check saved_command_line agar nt36525b_huaxianB ikut terdeteksi ke driver NT36525B
+                  pat = r'(strstr\([^,]+,\s*"nt36525b_hdp_dsi_vdo_hlt_al2350"\))'
+                  if re.search(pat, new_txt):
+                      new_txt = re.sub(
+                          pat,
+                          r'(\1 || strstr(saved_command_line, "nt36525b_huaxianB_hdp_dsi_vdo") || strstr(saved_command_line, "nt36525b_huaxian_hdp_dsi_vdo"))',
+                          new_txt
+                      )
+                      open(p, "w").write(new_txt)
+                      print(f"  PATCHED strstr saved_command_line di {p}")
           EOF
 
       - name: Compile kernel
