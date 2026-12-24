@@ -1,4 +1,4 @@
-name: Build Tatsumaki Safe Kernel (CPH2083)
+name: Build Tatsumaki-KSU-Next Kernel (CPH2083)
 
 on:
   workflow_dispatch:
@@ -6,37 +6,31 @@ on:
 jobs:
   build:
     runs-on: ubuntu-22.04
+
     steps:
       - name: Checkout kernel source
         uses: actions/checkout@v4
         with:
-          repository: tatsumaki-afk/Kernel_CPH2083
           ref: android-9
-          fetch-depth: 1
 
       - name: Install build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            bc bison build-essential ccache cpio curl flex git \
-            libelf-dev libncurses5 libncurses5-dev libssl-dev libtinfo5 \
-            lzop python3 rsync zip zlib1g-dev
+            bc bison build-essential ccache curl flex git \
+            libssl-dev libelf-dev libncurses5-dev lz4 \
+            python3 python2 unzip zip zlib1g-dev cpio
 
       - name: Download exact stock toolchain (Clang 4691093 + GCC 4.9)
         run: |
-          mkdir -p "$HOME/toolchains/clang-4691093"
-          curl -fSL --retry 5 --retry-delay 5 \
-            "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/android-9.0.0_r48/clang-4691093.tar.gz" \
-            -o /tmp/clang-4691093.tar.gz
-          tar -xzf /tmp/clang-4691093.tar.gz -C "$HOME/toolchains/clang-4691093"
-          rm -f /tmp/clang-4691093.tar.gz
-
-          git clone --depth=1 -b android-9.0.0_r48 \
-            https://android.googlesource.com/platform/prebuilts/gcc/linux-x86/aarch64/aarch64-linux-android-4.9 \
-            "$HOME/toolchains/aarch64-linux-android-4.9"
-
-          "$HOME/toolchains/clang-4691093/bin/clang" --version
-          "$HOME/toolchains/aarch64-linux-android-4.9/bin/aarch64-linux-android-gcc" --version
+          mkdir -p "$HOME/toolchain/clang" "$HOME/toolchain/gcc64"
+          curl -sL "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/android-9.0.0_r48/clang-4691093.tar.gz" \
+            | tar -xz -C "$HOME/toolchain/clang"
+          git clone --depth=1 \
+            "https://android.googlesource.com/platform/prebuilts/gcc/linux-x86/aarch64/aarch64-linux-android-4.9" \
+            "$HOME/toolchain/gcc64"
+          "$HOME/toolchain/clang/bin/clang" --version | head -n 2
+          "$HOME/toolchain/gcc64/bin/aarch64-linux-android-gcc" --version | head -n 1
 
       - name: Patch missing nt36525b_huaxianB LCM and filter CONFIG_CUSTOM_KERNEL_LCM
         run: |
@@ -111,6 +105,7 @@ jobs:
           python3 - << 'EOF'
           import os, re
 
+          # 1. Patch touch.c
           fw_h = "drivers/input/touchscreen/FW_19451_NT36525B_HUAXIANB.h"
           assert os.path.isfile(fw_h), f"File belum di-upload: {fw_h}"
 
@@ -177,6 +172,7 @@ jobs:
           open(p, "w").write(txt)
           print("OK! touch.c patched cleanly")
 
+          # 2. Patch nvt_drivers_nt36525b_noflash.c: izinkan ukuran fw 118992
           nvt_c = "drivers/input/touchscreen/oppo_touchscreen/Novatek/NT36525B_noflash/nvt_drivers_nt36525b_noflash.c"
           ntxt = open(nvt_c, "r", errors="replace").read()
           lines = ntxt.splitlines(True)
@@ -185,18 +181,23 @@ jobs:
               if "fw file size not match" in ln:
                   for j in range(i - 1, max(-1, i - 6), -1):
                       if re.search(r'\bif\s*\(.*size.*\)', lines[j]):
+                          old_cond = lines[j]
                           lines[j] = re.sub(
                               r'if\s*\((.*)\)',
                               r'if ((\1) && 0) /* allow 118992 stock HUAXIANB fw */',
                               lines[j],
                               count=1
                           )
+                          print(f"PATCHED nvt line {j+1}:\n  OLD: {old_cond.rstrip()}\n  NEW: {lines[j].rstrip()}")
                           patched_nvt = True
                           break
-          assert patched_nvt, "Gagal patch nvt_drivers_nt36525b_noflash.c"
-          open(nvt_c, "w").write("".join(lines))
-          print("OK! nvt_drivers_nt36525b_noflash.c size check bypassed")
+          if patched_nvt:
+              open(nvt_c, "w").write("".join(lines))
+              print("OK! nvt_drivers_nt36525b_noflash.c size check bypassed")
+          else:
+              raise RuntimeError("Gagal menemukan pola if(...size...) di nvt_drivers_nt36525b_noflash.c")
 
+          # 3. Patch touchpanel_common_driver.c: reload TP fw on resume when gesture_enable is on
           tp_common = "drivers/input/touchscreen/oppo_touchscreen/touchpanel_common_driver.c"
           tctxt = open(tp_common, "r", errors="replace").read()
           old_res = "if (!ts->lcd_trigger_load_tp_fw_support) {"
@@ -207,125 +208,340 @@ jobs:
           print("OK! touchpanel_common_driver.c DT2W resume fix applied")
           EOF
 
-      - name: Compile Tatsumaki Safe kernel + modules
+      - name: Integrate KernelSU-Next (legacy branch + manual hooks)
         run: |
-          export PATH="$HOME/toolchains/clang-4691093/bin:$HOME/toolchains/aarch64-linux-android-4.9/bin:$PATH"
-          export ARCH=arm64
-          export SUBARCH=arm64
+          curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh" | bash -s legacy
+
+          python3 - << 'EOF'
+          import re
+
+          # 1. fs/exec.c
+          p = "fs/exec.c"
+          t = open(p, "r").read()
+          if "ksu_handle_execveat" not in t:
+              decl = (
+                  "#ifdef CONFIG_KSU\n"
+                  "__attribute__((hot))\n"
+                  "extern int ksu_handle_execveat(int *fd, struct filename **filename_ptr,\n"
+                  "\t\t\t       void *argv, void *envp, int *flags);\n"
+                  "#endif\n\n"
+              )
+              m = re.search(r'(?m)^int\s+do_execve\s*\(', t)
+              assert m, "do_execve not found in fs/exec.c"
+              t = t[:m.start()] + decl + t[m.start():]
+
+              # hook do_execve
+              pat_exec = r'(int\s+do_execve\s*\([^)]*\)\s*\{.*?return\s+do_execveat_common\s*\()'
+              m1 = re.search(pat_exec, t, flags=re.S)
+              assert m1, "do_execve return not found"
+              hook1 = (
+                  "#ifdef CONFIG_KSU\n"
+                  "\tksu_handle_execveat((int *)AT_FDCWD, &filename, &argv, &envp, 0);\n"
+                  "#endif\n\t"
+              )
+              t = t[:m1.end() - len("return do_execveat_common(")] + hook1 + t[m1.end() - len("return do_execveat_common("):]
+
+              # hook compat_do_execve (32-bit ksud / 32-on-64)
+              pat_cexec = r'(static\s+int\s+compat_do_execve\s*\([^)]*\)\s*\{.*?return\s+do_execveat_common\s*\()'
+              m2 = re.search(pat_cexec, t, flags=re.S)
+              assert m2, "compat_do_execve return not found"
+              hook2 = (
+                  "#ifdef CONFIG_KSU\n"
+                  "\tksu_handle_execveat((int *)AT_FDCWD, &filename, &argv, &envp, 0);\n"
+                  "#endif\n\t"
+              )
+              t = t[:m2.end() - len("return do_execveat_common(")] + hook2 + t[m2.end() - len("return do_execveat_common("):]
+
+              open(p, "w").write(t)
+              print("OK: fs/exec.c patched")
+
+          # 2. fs/open.c
+          p = "fs/open.c"
+          t = open(p, "r").read()
+          if "ksu_handle_faccessat" not in t:
+              decl = (
+                  "#ifdef CONFIG_KSU\n"
+                  "__attribute__((hot))\n"
+                  "extern int ksu_handle_faccessat(int *dfd, const char __user **filename_user,\n"
+                  "\t\t\t\tint *mode, int *flags);\n"
+                  "#endif\n\n"
+              )
+              m = re.search(r'(?m)^SYSCALL_DEFINE3\s*\(\s*faccessat\b', t)
+              assert m, "SYSCALL_DEFINE3(faccessat) not found in fs/open.c"
+              t = t[:m.start()] + decl + t[m.start():]
+
+              m2 = re.search(
+                  r'(SYSCALL_DEFINE3\s*\(\s*faccessat\b.*?)(\n\tif\s*\(\s*mode\s*&\s*~S_IRWXO\s*\))',
+                  t,
+                  flags=re.S
+              )
+              assert m2, "faccessat body anchor not found"
+              hook = (
+                  "\n#ifdef CONFIG_KSU\n"
+                  "\tksu_handle_faccessat(&dfd, &filename, &mode, NULL);\n"
+                  "#endif\n"
+              )
+              t = t[:m2.start(2)] + hook + t[m2.start(2):]
+              open(p, "w").write(t)
+              print("OK: fs/open.c patched")
+
+          # 3. fs/read_write.c
+          p = "fs/read_write.c"
+          t = open(p, "r").read()
+          if "ksu_handle_sys_read" not in t:
+              decl = (
+                  "#ifdef CONFIG_KSU\n"
+                  "extern bool ksu_vfs_read_hook __read_mostly;\n"
+                  "extern __attribute__((cold)) int ksu_handle_sys_read(unsigned int fd,\n"
+                  "\t\t\t\t\tchar __user **buf_ptr, size_t *count_ptr);\n"
+                  "#endif\n\n"
+              )
+              m = re.search(r'(?m)^SYSCALL_DEFINE3\s*\(\s*read\b', t)
+              assert m, "SYSCALL_DEFINE3(read) not found in fs/read_write.c"
+              t = t[:m.start()] + decl + t[m.start():]
+
+              m2 = re.search(
+                  r'(SYSCALL_DEFINE3\s*\(\s*read\b.*?)(\n\tif\s*\(\s*f\.file\s*\)\s*\{)',
+                  t,
+                  flags=re.S
+              )
+              assert m2, "sys_read body anchor not found"
+              hook = (
+                  "\n#ifdef CONFIG_KSU\n"
+                  "\tif (unlikely(ksu_vfs_read_hook))\n"
+                  "\t\tksu_handle_sys_read(fd, &buf, &count);\n"
+                  "#endif\n"
+              )
+              t = t[:m2.start(2)] + hook + t[m2.start(2):]
+              open(p, "w").write(t)
+              print("OK: fs/read_write.c patched")
+
+          # 4. fs/stat.c
+          p = "fs/stat.c"
+          t = open(p, "r").read()
+          if "ksu_handle_stat" not in t:
+              decl = (
+                  "#ifdef CONFIG_KSU\n"
+                  "__attribute__((hot))\n"
+                  "extern int ksu_handle_stat(int *dfd, const char __user **filename_user,\n"
+                  "\t\t\t   int *flags);\n"
+                  "#endif\n\n"
+              )
+              m = re.search(r'(?m)^SYSCALL_DEFINE4\s*\(\s*newfstatat\b', t)
+              assert m, "SYSCALL_DEFINE4(newfstatat) not found in fs/stat.c"
+              t = t[:m.start()] + decl + t[m.start():]
+
+              m2 = re.search(
+                  r'(SYSCALL_DEFINE4\s*\(\s*newfstatat\b.*?)(\n\terror\s*=\s*vfs_fstatat\s*\()',
+                  t,
+                  flags=re.S
+              )
+              assert m2, "newfstatat body anchor not found"
+              hook = (
+                  "\n#ifdef CONFIG_KSU\n"
+                  "\tksu_handle_stat(&dfd, &filename, &flag);\n"
+                  "#endif\n"
+              )
+              t = t[:m2.start(2)] + hook + t[m2.start(2):]
+              open(p, "w").write(t)
+              print("OK: fs/stat.c patched")
+
+          # 5. kernel/reboot.c
+          p = "kernel/reboot.c"
+          t = open(p, "r").read()
+          if "ksu_handle_sys_reboot" not in t:
+              decl = (
+                  "#ifdef CONFIG_KSU\n"
+                  "extern int ksu_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user **arg);\n"
+                  "#endif\n\n"
+              )
+              m = re.search(r'(?m)^SYSCALL_DEFINE4\s*\(\s*reboot\b', t)
+              assert m, "SYSCALL_DEFINE4(reboot) not found in kernel/reboot.c"
+              t = t[:m.start()] + decl + t[m.start():]
+
+              m2 = re.search(
+                  r'(SYSCALL_DEFINE4\s*\(\s*reboot\b.*?)(\n\t/\*\s*We only trust the superuser)',
+                  t,
+                  flags=re.S
+              )
+              assert m2, "reboot body anchor not found"
+              hook = (
+                  "\n#ifdef CONFIG_KSU\n"
+                  "\tksu_handle_sys_reboot(magic1, magic2, cmd, &arg);\n"
+                  "#endif\n"
+              )
+              t = t[:m2.start(2)] + hook + t[m2.start(2):]
+              open(p, "w").write(t)
+              print("OK: kernel/reboot.c patched")
+          EOF
+
+      - name: Add temporary [MODDBG] logging for silent -ENOEXEC in kernel/module.c
+        run: |
+          python3 - << 'EOF'
+          p = "kernel/module.c"
+          txt = open(p, "r").read()
+
+          old_force = (
+              "#else\n"
+              "\treturn -ENOEXEC;\n"
+              "#endif\n"
+          )
+          new_force = (
+              "#else\n"
+              "\tpr_err(\"[MODDBG] try_to_force_load(%s, %s)\\n\", mod ? mod->name : \"null\", reason ? reason : \"null\");\n"
+              "\treturn -ENOEXEC;\n"
+              "#endif\n"
+          )
+          assert txt.count(old_force) == 1, f"old_force count={txt.count(old_force)}"
+          txt = txt.replace(old_force, new_force, 1)
+
+          old_hdr = (
+              "static int elf_header_check(struct load_info *info)\n"
+              "{\n"
+              "\tif (info->len < sizeof(*(info->hdr)))\n"
+              "\t\treturn -ENOEXEC;\n"
+          )
+          new_hdr = (
+              "static int elf_header_check(struct load_info *info)\n"
+              "{\n"
+              "\tif (info->len < sizeof(*(info->hdr))) {\n"
+              "\t\tpr_err(\"[MODDBG] elf len too small: %lu\\n\", info->len);\n"
+              "\t\treturn -ENOEXEC;\n"
+              "\t}\n"
+          )
+          assert old_hdr in txt, "old_hdr not found"
+          txt = txt.replace(old_hdr, new_hdr, 1)
+
+          old_hdr2 = (
+              "\t\t|| info->hdr->e_shentsize != sizeof(Elf_Shdr))\n"
+              "\t\treturn -ENOEXEC;\n"
+          )
+          new_hdr2 = (
+              "\t\t|| info->hdr->e_shentsize != sizeof(Elf_Shdr)) {\n"
+              "\t\tpr_err(\"[MODDBG] elf hdr mismatch: type=%u mach=%u shent=%u\\n\", info->hdr->e_type, info->hdr->e_machine, info->hdr->e_shentsize);\n"
+              "\t\treturn -ENOEXEC;\n"
+              "\t}\n"
+          )
+          assert old_hdr2 in txt, "old_hdr2 not found"
+          txt = txt.replace(old_hdr2, new_hdr2, 1)
+
+          open(p, "w").write(txt)
+          print("OK! kernel/module.c [MODDBG] added")
+          EOF
+
+      - name: Configure Tatsumaki-KSU-Next (no modversions)
+        run: |
+          export PATH="$HOME/toolchain/clang/bin:$HOME/toolchain/gcc64/bin:$PATH"
+          make O=out ARCH=arm64 CC=clang \
+            CLANG_TRIPLE=aarch64-linux-gnu- \
+            CROSS_COMPILE=aarch64-linux-android- \
+            stock_19451_defconfig
+
+          scripts/config --file out/.config \
+            --enable CONFIG_KSU \
+            --disable CONFIG_KSU_KPROBE_HOOKS \
+            --disable CONFIG_MODVERSIONS \
+            --set-str CONFIG_LOCALVERSION "-Tatsumaki-KSUN"
+
+          make O=out ARCH=arm64 CC=clang \
+            CLANG_TRIPLE=aarch64-linux-gnu- \
+            CROSS_COMPILE=aarch64-linux-android- \
+            olddefconfig
+
+          grep -E "CONFIG_LOCALVERSION=|CONFIG_KSU|CONFIG_MODVERSIONS|CONFIG_MODULE_SIG|CONFIG_MODULES=" out/.config
+
+      - name: Compile Tatsumaki-KSU-Next Kernel & Modules
+        run: |
+          export PATH="$HOME/toolchain/clang/bin:$HOME/toolchain/gcc64/bin:$PATH"
           export KBUILD_BUILD_USER=tatsumaki
           export KBUILD_BUILD_HOST=github
-
-          mkdir -p out
-          make O=out stock_19451_defconfig
-          scripts/config --file out/.config --set-str LOCALVERSION "-Tatsumaki-Safe"
-          scripts/config --file out/.config -d LOCALVERSION_AUTO
-          make O=out olddefconfig
-
-          make -j"$(nproc --all)" O=out \
+          make -j"$(nproc --all)" O=out ARCH=arm64 \
             CC=clang \
             CLANG_TRIPLE=aarch64-linux-gnu- \
-            CROSS_COMPILE=aarch64-linux-android-
-
+            CROSS_COMPILE=aarch64-linux-android- \
+            Image.gz-dtb modules
           ls -lh out/arch/arm64/boot/Image.gz-dtb
-          stat -c "Image.gz-dtb bytes: %s" out/arch/arm64/boot/Image.gz-dtb
 
-      - name: Collect and strip 8 vendor .ko modules
+      - name: Package Tatsumaki-KSU-Next AnyKernel3 Zip
         run: |
-          STRIP="$HOME/toolchains/aarch64-linux-android-4.9/bin/aarch64-linux-android-strip"
-          mkdir -p vendor_modules
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git anykernel
+          cp out/arch/arm64/boot/Image.gz-dtb anykernel/
+          mkdir -p anykernel/vendor_modules
 
+          STRIP="$HOME/toolchain/gcc64/bin/aarch64-linux-android-strip"
           copy_mod() {
-            src="$1"
-            dst="$2"
+            local src="$1"
+            local dst="anykernel/vendor_modules/$2"
             if [ -f "$src" ]; then
-              cp "$src" "vendor_modules/$dst"
-              "$STRIP" --strip-debug "vendor_modules/$dst"
-              echo "OK: $dst"
+              cp "$src" "$dst"
+              "$STRIP" --strip-debug "$dst"
+              echo "OK: $2 ($(stat -c%s "$dst") B)"
+              strings "$dst" | grep -m1 "^vermagic="
             else
-              echo "WARN: missing $src"
+              echo "WARN: tidak ditemukan $src"
             fi
           }
 
-          copy_mod "out/drivers/misc/mediatek/connectivity/common/wmt_drv.ko" "wmt_drv.ko"
-          copy_mod "out/drivers/misc/mediatek/connectivity/wlan/adaptor/wmt_chrdev_wifi.ko" "wmt_chrdev_wifi.ko"
-          copy_mod "out/drivers/misc/mediatek/connectivity/wlan/core/gen4m/wlan_6765_axi.ko" "wlan_drv_gen4m.ko"
-          copy_mod "out/drivers/misc/mediatek/connectivity/bt/mt66xx/bt_drv.ko" "bt_drv.ko"
-          copy_mod "out/drivers/misc/mediatek/connectivity/gps/gps_drv.ko" "gps_drv.ko"
-          copy_mod "out/drivers/misc/mediatek/connectivity/fmradio/fmradio_drv.ko" "fmradio_drv.ko"
-          copy_mod "out/drivers/misc/mediatek/fpsgo_cus/fpsgo.ko" "fpsgo.ko"
-          copy_mod "out/drivers/misc/mediatek/met_drv/met.ko" "met.ko"
+          copy_mod out/drivers/misc/mediatek/connectivity/common/wmt_drv.ko wmt_drv.ko
+          copy_mod out/drivers/misc/mediatek/connectivity/wlan/adaptor/wmt_chrdev_wifi.ko wmt_chrdev_wifi.ko
+          copy_mod out/drivers/misc/mediatek/connectivity/wlan/core/gen4m/wlan_6765_axi.ko wlan_drv_gen4m.ko
+          copy_mod out/drivers/misc/mediatek/connectivity/bt/mt66xx/bt_drv.ko bt_drv.ko
+          copy_mod out/drivers/misc/mediatek/connectivity/gps/gps_drv.ko gps_drv.ko
+          copy_mod out/drivers/misc/mediatek/connectivity/fmradio/fmradio_drv.ko fmradio_drv.ko
+          copy_mod out/drivers/misc/mediatek/fpsgo_cus/fpsgo.ko fpsgo.ko
+          copy_mod out/drivers/misc/mediatek/met_drv/met.ko met.ko
 
-          ls -lh vendor_modules/
-
-      - name: Package AnyKernel3 zip (fixed for CPH2083 SAR)
-        run: |
-          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git ak3
-          rm -rf ak3/.git ak3/README.md ak3/LICENSE
-
-          cp out/arch/arm64/boot/Image.gz-dtb ak3/Image.gz-dtb
-          mkdir -p ak3/vendor_modules
-          cp vendor_modules/*.ko ak3/vendor_modules/
-
-          cat << 'EOF' > ak3/anykernel.sh
+          cat > anykernel/anykernel.sh << 'EOF'
+          ### AnyKernel3 Ramdisk Mod Script
           properties() { '
-          kernel.string=Tatsumaki Safe Kernel for Oppo A12 (CPH2083 / OP4BFB)
-          do.devicecheck=1
+          kernel.string=Tatsumaki-KSU-Next CPH2083 (legacy manual hooks)
+          do.devicecheck=0
           do.modules=0
           do.systemless=0
           do.cleanup=1
           do.cleanuponabort=0
-          device.name1=OP4BFB
-          device.name2=CPH2083
-          supported.versions=
+          device.name1=CPH2083
+          device.name2=OP4BFB
           '; }
 
-          BLOCK=/dev/block/by-name/boot
-          IS_SLOT_DEVICE=0
-          RAMDISK_COMPRESSION=auto
-          PATCH_VBMETA_FLAG=auto
+          BLOCK=/dev/block/mmcblk0p30;
+          IS_SLOT_DEVICE=0;
+          RAMDISK_COMPRESSION=auto;
+          PATCH_VBMETA_FLAG=auto;
 
           . tools/ak3-core.sh;
 
-          ui_print "- Flashing Tatsumaki-Safe kernel to /dev/block/mmcblk0p30..."
-          split_boot;
-          flash_boot;
+          dump_boot;
+          write_boot;
 
-          AK3_DIR=/tmp/anykernel
-          V_MNT=/mnt_tatsumaki_vendor
-          mkdir -p "$V_MNT"
-          umount "$V_MNT" 2>/dev/null || true
-          umount /vendor 2>/dev/null || true
-
-          ui_print "- Installing vendor modules -> mmcblk0p36..."
-          if mount -t ext4 -o rw /dev/block/mmcblk0p36 "$V_MNT" 2>/dev/null || mount -o rw /dev/block/mmcblk0p36 "$V_MNT" 2>/dev/null; then
-            mkdir -p "$V_MNT/lib/modules"
-            COUNT=0
-            for ko in "$AK3_DIR"/vendor_modules/*.ko; do
+          ui_print "Installing matching vendor kernel modules...";
+          mkdir -p /tmp/vendor_mnt
+          umount /tmp/vendor_mnt 2>/dev/null || true
+          if mount -t ext4 -o rw /dev/block/mmcblk0p36 /tmp/vendor_mnt; then
+            for ko in /tmp/anykernel/vendor_modules/*.ko; do
               [ -f "$ko" ] || continue
-              cp -f "$ko" "$V_MNT/lib/modules/$(basename "$ko")"
-              chown 0:0 "$V_MNT/lib/modules/$(basename "$ko")"
-              chmod 0644 "$V_MNT/lib/modules/$(basename "$ko")"
-              chcon u:object_r:vendor_file:s0 "$V_MNT/lib/modules/$(basename "$ko")" 2>/dev/null || true
-              COUNT=$((COUNT + 1))
+              name=$(basename "$ko")
+              cp -f "$ko" "/tmp/vendor_mnt/lib/modules/$name"
+              chown 0:0 "/tmp/vendor_mnt/lib/modules/$name"
+              chmod 0644 "/tmp/vendor_mnt/lib/modules/$name"
+              chcon u:object_r:vendor_file:s0 "/tmp/vendor_mnt/lib/modules/$name" 2>/dev/null || true
+              ui_print "  installed $name"
             done
             sync
-            umount "$V_MNT" 2>/dev/null || true
-            ui_print "  OK: $COUNT .ko modules installed."
+            umount /tmp/vendor_mnt
           else
-            ui_print "! ERROR: failed to mount mmcblk0p36"
+            ui_print "WARN: gagal mount /dev/block/mmcblk0p36 rw!"
           fi
-
+          ui_print "Done!";
           exit 0;
           EOF
-          chmod +x ak3/anykernel.sh
 
-          cd ak3
-          zip -r9 ../Tatsumaki-Safe-CPH2083.zip .
-          cd ..
-          ls -lh Tatsumaki-Safe-CPH2083.zip
+          rm -rf anykernel/.git anykernel/README.md
+          (cd anykernel && zip -r9 ../Tatsumaki-KSU-Next-CPH2083.zip . -x "*.git*")
+          ls -lh Tatsumaki-KSU-Next-CPH2083.zip
 
-      - name: Upload AnyKernel3 zip artifact
+      - name: Upload Tatsumaki-KSU-Next-CPH2083.zip
         uses: actions/upload-artifact@v4
         with:
-          name: Tatsumaki-Safe-CPH2083
-          path: Tatsumaki-Safe-CPH2083.zip
+          name: Tatsumaki-KSU-Next-CPH2083
+          path: Tatsumaki-KSU-Next-CPH2083.zip
