@@ -268,31 +268,61 @@ jobs:
 
           curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh" | bash -s legacy
 
-          python3 - << 'EOF'
-          import os, re
+          # Global 4.9 compatibility header injected into all KSU units via Kbuild
+          cat > KernelSU-Next/kernel/ksu_49_compat.h << 'EOF'
+          /* SPDX-License-Identifier: GPL-2.0 */
+          #ifndef __KSU_49_COMPAT_H
+          #define __KSU_49_COMPAT_H
 
-          # 0. Backport kvmalloc_array (< 4.12) in KernelSU-Next/kernel/infra/symbol_resolver.c
-          sr = "KernelSU-Next/kernel/infra/symbol_resolver.c"
-          if os.path.isfile(sr):
-              stxt = open(sr, "r").read()
-              if "kvmalloc_array" in stxt and "static inline void *kvmalloc_array" not in stxt:
-                  compat = (
-                      "#include <linux/version.h>\n"
-                      "#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 12, 0)\n"
-                      "#include <linux/slab.h>\n"
-                      "#include <linux/vmalloc.h>\n"
-                      "static inline void *kvmalloc_array(size_t n, size_t size, gfp_t flags)\n"
-                      "{\n"
-                      "\tsize_t bytes;\n"
-                      "\tif (n && size > ((size_t)-1) / n)\n"
-                      "\t\treturn NULL;\n"
-                      "\tbytes = n * size;\n"
-                      "\treturn kmalloc(bytes, flags) ?: vmalloc(bytes);\n"
-                      "}\n"
-                      "#endif\n\n"
-                  )
-                  open(sr, "w").write(compat + stxt)
-                  print("OK: kvmalloc_array backported in symbol_resolver.c")
+          #include <linux/version.h>
+          #include <linux/types.h>
+
+          #if LINUX_VERSION_CODE < KERNEL_VERSION(4, 16, 0)
+          #include <linux/poll.h>
+          typedef unsigned int __poll_t;
+          #ifndef EPOLLIN
+          #define EPOLLIN      POLLIN
+          #endif
+          #ifndef EPOLLOUT
+          #define EPOLLOUT     POLLOUT
+          #endif
+          #ifndef EPOLLERR
+          #define EPOLLERR     POLLERR
+          #endif
+          #ifndef EPOLLHUP
+          #define EPOLLHUP     POLLHUP
+          #endif
+          #ifndef EPOLLRDNORM
+          #define EPOLLRDNORM  POLLRDNORM
+          #endif
+          #ifndef EPOLLWRNORM
+          #define EPOLLWRNORM  POLLWRNORM
+          #endif
+          #endif
+
+          #if LINUX_VERSION_CODE < KERNEL_VERSION(4, 12, 0)
+          #include <linux/slab.h>
+          #include <linux/vmalloc.h>
+          static inline void *kvmalloc_array(size_t n, size_t size, gfp_t flags)
+          {
+              size_t bytes;
+              if (n && size > ((size_t)-1) / n)
+                  return NULL;
+              bytes = n * size;
+              return kmalloc(bytes, flags) ?: vmalloc(bytes);
+          }
+          #endif
+
+          #endif /* __KSU_49_COMPAT_H */
+          EOF
+
+          if ! grep -q "ksu_49_compat.h" KernelSU-Next/kernel/Kbuild; then
+            printf '\nccflags-y += -include $(srctree)/drivers/kernelsu/ksu_49_compat.h\n' >> KernelSU-Next/kernel/Kbuild
+            echo "OK: ksu_49_compat.h injected via Kbuild"
+          fi
+
+          python3 - << 'EOF'
+          import re
 
           # 1. fs/exec.c
           p = "fs/exec.c"
