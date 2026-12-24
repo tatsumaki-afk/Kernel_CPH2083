@@ -1,4 +1,4 @@
-name: Build Tatsumaki-KSU-Next Kernel (CPH2083)
+name: Build Tatsumaki-KSU-Next CPH2083
 
 on:
   workflow_dispatch:
@@ -6,12 +6,9 @@ on:
 jobs:
   build:
     runs-on: ubuntu-22.04
-
     steps:
       - name: Checkout kernel source
         uses: actions/checkout@v4
-        with:
-          ref: android-9
 
       - name: Install build dependencies
         run: |
@@ -268,6 +265,28 @@ jobs:
 
           curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh" | bash -s legacy
 
+          # Diagnostics + bypass strict data_app_magic check (Issue #1655)
+          echo "=== KSU reboot hook references ==="
+          grep -rn "ksu_handle_sys_reboot" KernelSU-Next/kernel/ || true
+          echo "=== throne_tracker data_app_magic ==="
+          grep -rn "data_app_magic" KernelSU-Next/kernel/manager/throne_tracker.c || true
+
+          python3 - << 'EOF'
+          import re
+          p = "KernelSU-Next/kernel/manager/throne_tracker.c"
+          t = open(p, "r").read()
+          t2, n = re.subn(
+              r'(if\s*\([^)]*s_magic\s*!=\s*data_app_magic[^)]*\))',
+              r'if (0 /* bypass strict data_app_magic check for legacy */)',
+              t
+          )
+          if n:
+              open(p, "w").write(t2)
+              print(f"OK: bypassed {n} data_app_magic check(s) in throne_tracker.c")
+          else:
+              print("INFO: no s_magic != data_app_magic pattern matched")
+          EOF
+
           # Global 4.9 compatibility header injected into all KSU units via Kbuild
           cat > KernelSU-Next/kernel/ksu_49_compat.h << 'EOF'
           /* SPDX-License-Identifier: GPL-2.0 */
@@ -514,7 +533,7 @@ jobs:
           open(p, "w").write(txt)
           EOF
 
-      - name: Configure Tatsumaki-KSU-Next (no modversions)
+      - name: Configure Tatsumaki-KSU-Next (no modversions, debug on)
         run: |
           echo "=== Kconfig select MODVERSIONS ==="
           grep -rn "select MODVERSIONS" --include="Kconfig*" . || true
@@ -530,6 +549,7 @@ jobs:
 
           scripts/config --file out/.config \
             --enable CONFIG_KSU \
+            --enable CONFIG_KSU_DEBUG \
             --disable CONFIG_KSU_KPROBE_HOOKS \
             --disable CONFIG_MODVERSIONS \
             --set-str CONFIG_LOCALVERSION "-Tatsumaki-KSUN"
@@ -606,26 +626,38 @@ jobs:
 
           . tools/ak3-core.sh;
 
-          dump_boot;
-          write_boot;
+          split_boot;
+          flash_boot;
 
           ui_print "Installing matching vendor kernel modules...";
-          mkdir -p /tmp/vendor_mnt
-          umount /tmp/vendor_mnt 2>/dev/null || true
-          if mount -t ext4 -o rw /dev/block/mmcblk0p36 /tmp/vendor_mnt; then
+          DEV=/dev/block/mmcblk0p36
+          MNT=$(grep -m1 "^$DEV " /proc/mounts | awk '{print $2}')
+          NEED_UMOUNT=0
+          if [ -n "$MNT" ]; then
+            ui_print "Vendor already mounted at $MNT, remounting rw...";
+            mount -o remount,rw "$MNT" 2>&1 || ui_print "WARN: remount rw gagal di $MNT"
+          else
+            MNT=/tmp/vendor_mnt
+            mkdir -p "$MNT"
+            umount /vendor 2>/dev/null || true
+            if mount -t ext4 -o rw "$DEV" "$MNT" 2>/tmp/mnt_err.txt; then
+              NEED_UMOUNT=1
+            else
+              ui_print "WARN: gagal mount $DEV rw: $(cat /tmp/mnt_err.txt)"
+            fi
+          fi
+          if [ -d "$MNT/lib/modules" ]; then
             for ko in /tmp/anykernel/vendor_modules/*.ko; do
               [ -f "$ko" ] || continue
               name=$(basename "$ko")
-              cp -f "$ko" "/tmp/vendor_mnt/lib/modules/$name"
-              chown 0:0 "/tmp/vendor_mnt/lib/modules/$name"
-              chmod 0644 "/tmp/vendor_mnt/lib/modules/$name"
-              chcon u:object_r:vendor_file:s0 "/tmp/vendor_mnt/lib/modules/$name" 2>/dev/null || true
+              cp -f "$ko" "$MNT/lib/modules/$name"
+              chown 0:0 "$MNT/lib/modules/$name"
+              chmod 0644 "$MNT/lib/modules/$name"
+              chcon u:object_r:vendor_file:s0 "$MNT/lib/modules/$name" 2>/dev/null || true
               ui_print "  installed $name"
             done
             sync
-            umount /tmp/vendor_mnt
-          else
-            ui_print "WARN: gagal mount /dev/block/mmcblk0p36 rw!"
+            [ "$NEED_UMOUNT" = "1" ] && umount "$MNT"
           fi
           ui_print "Done!";
           exit 0;
