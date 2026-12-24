@@ -208,8 +208,9 @@ jobs:
           print("OK! touchpanel_common_driver.c DT2W resume fix applied")
           EOF
 
-      - name: Integrate KernelSU-Next (legacy branch + manual hooks + 4.9 overflow.h)
+      - name: Integrate KernelSU-Next (legacy branch + manual hooks + 4.9 header shims)
         run: |
+          # Backport include/linux/overflow.h (added in 4.18)
           if [ ! -f include/linux/overflow.h ]; then
             cat > include/linux/overflow.h << 'EOF'
           /* SPDX-License-Identifier: GPL-2.0 OR MIT */
@@ -252,6 +253,15 @@ jobs:
           EOF
             echo "OK: include/linux/overflow.h backported for 4.9"
           fi
+
+          # Shim include/linux/sched/*.h (split out in 4.11+)
+          mkdir -p include/linux/sched
+          for h in signal.h task.h mm.h user.h jobctl.h; do
+            if [ ! -f "include/linux/sched/$h" ]; then
+              printf '#include <linux/sched.h>\n' > "include/linux/sched/$h"
+              echo "OK: shimmed include/linux/sched/$h"
+            fi
+          done
 
           curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh" | bash -s legacy
 
@@ -414,6 +424,22 @@ jobs:
               t = t[:m2.start(2)] + hook + t[m2.start(2):]
               open(p, "w").write(t)
               print("OK: kernel/reboot.c patched")
+
+          # Check any other missing linux/*.h headers referenced by KSU
+          import os
+          missing = set()
+          for root, _, files in os.walk("KernelSU-Next/kernel"):
+              for fn in files:
+                  if not fn.endswith((".c", ".h")):
+                      continue
+                  content = open(os.path.join(root, fn), errors="ignore").read()
+                  for h in re.findall(r'#include\s*<(linux/[^>]+)>', content):
+                      if not os.path.isfile(os.path.join("include", h)):
+                          missing.add(h)
+          if missing:
+              print("WARN: missing linux headers referenced in KSU:", sorted(missing))
+          else:
+              print("OK: all linux/*.h headers referenced in KSU exist")
           EOF
 
       - name: Add temporary [MODDBG] logging for silent -ENOEXEC in kernel/module.c
