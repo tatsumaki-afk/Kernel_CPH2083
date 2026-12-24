@@ -1,4 +1,4 @@
-name: Build Tatsumaki Kernel CPH2083 (AnyKernel3)
+name: Build Tatsumaki Kernel (CPH2083)
 
 on:
   workflow_dispatch:
@@ -215,6 +215,14 @@ jobs:
           test -e net/wireguard/Makefile
           echo "OK! WireGuard integrated into net/wireguard"
 
+      - name: Fix F2FS vs EXT4 discard thread symbol collision
+        run: |
+          for fn in stop_discard_thread create_discard_thread destroy_discard_thread issue_discard_thread; do
+            grep -rlw "$fn" fs/f2fs/ | xargs -r sed -i "s/\b${fn}\b/f2fs_${fn}/g"
+          done
+          echo "=== VERIFY ==="
+          grep -rn "f2fs_stop_discard_thread" fs/f2fs/ || true
+
       - name: Configure Tatsumaki Kernel
         run: |
           export PATH="$HOME/toolchains/clang-4691093/bin:$HOME/toolchains/aarch64-linux-android-4.9/bin:$PATH"
@@ -314,104 +322,120 @@ jobs:
 
           ls -lh out/arch/arm64/boot/Image.gz-dtb
 
-      - name: Package Tatsumaki AnyKernel3 zip (with rootless init rc)
+      - name: Collect and strip vendor kernel modules (.ko)
         run: |
-          AK3="$HOME/AnyKernel3"
-          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git "$AK3"
-          cp out/arch/arm64/boot/Image.gz-dtb "$AK3/Image.gz-dtb"
+          export PATH="$HOME/toolchains/aarch64-linux-android-4.9/bin:$PATH"
+          mkdir -p ak3_modules
+          cp out/drivers/misc/mediatek/connectivity/common/wmt_drv.ko ak3_modules/
+          cp out/drivers/misc/mediatek/connectivity/wlan/adaptor/wmt_chrdev_wifi.ko ak3_modules/
+          cp out/drivers/misc/mediatek/connectivity/wlan/core/gen4m/wlan_6765_axi.ko ak3_modules/wlan_drv_gen4m.ko
+          cp out/drivers/misc/mediatek/connectivity/bt/mt66xx/bt_drv.ko ak3_modules/
+          cp out/drivers/misc/mediatek/connectivity/gps/gps_drv.ko ak3_modules/
+          cp out/drivers/misc/mediatek/connectivity/fmradio/fmradio_drv.ko ak3_modules/
+          cp out/drivers/misc/mediatek/fpsgo_cus/fpsgo.ko ak3_modules/
+          cp out/drivers/misc/mediatek/met_drv/met.ko ak3_modules/
+          aarch64-linux-android-strip --strip-unneeded ak3_modules/*.ko
+          echo "=== COLLECTED MODULES ==="
+          ls -lh ak3_modules/
 
-          cat << 'EOF' > "$AK3/tatsumaki.rc"
+      - name: Package AnyKernel3 (Tatsumaki-Kernel-CPH2083.zip)
+        run: |
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git AnyKernel3
+          rm -rf AnyKernel3/.git AnyKernel3/README.md AnyKernel3/LICENSE
+          cp out/arch/arm64/boot/Image.gz-dtb AnyKernel3/
+          cp -r ak3_modules AnyKernel3/vendor_modules
+
+          cat << 'EOF' > AnyKernel3/tatsumaki.rc
           on property:sys.boot_completed=1
-              # Responsiveness: gentle top-app boost
-              write /dev/stune/top-app/schedtune.boost 15
-              write /dev/stune/top-app/schedtune.prefer_idle 1
-
-              # eMMC 5.1 queue tuning
+              write /proc/sys/net/ipv4/tcp_congestion_control bbr
               write /sys/block/mmcblk0/queue/scheduler deadline
-              write /sys/block/mmcblk0/queue/iostats 0
               write /sys/block/mmcblk0/queue/read_ahead_kb 512
-              write /sys/block/mmcblk0/queue/add_random 0
-
-              # VM tuning (safe for 2 GB - 4 GB RAM CPH2083)
-              write /proc/sys/vm/swappiness 100
+              write /sys/block/mmcblk0/queue/iostats 0
+              write /dev/stune/top-app/schedtune.boost 15
               write /proc/sys/vm/vfs_cache_pressure 60
               write /proc/sys/vm/dirty_background_ratio 3
               write /proc/sys/vm/dirty_ratio 15
               write /proc/sys/vm/page-cluster 0
-
-              # Networking: override ROM cubic back to BBR after boot
-              write /proc/sys/net/ipv4/tcp_congestion_control bbr
           EOF
 
-          cat << 'EOF' > "$AK3/anykernel.sh"
+          cat << 'EOF' > AnyKernel3/anykernel.sh
           ### AnyKernel3 Ramdisk Mod Script
           ## osm0sis @ xda-developers
 
           ### AnyKernel setup
           properties() { '
           kernel.string=Tatsumaki Kernel for Oppo A12 (CPH2083 / OP4BFB)
-          do.devicecheck=0
+          do.devicecheck=1
           do.modules=0
           do.systemless=0
           do.cleanup=1
           do.cleanuponabort=0
+          device.name1=CPH2083
+          device.name2=OP4BFB
+          device.name3=oppo6765
           supported.versions=
           supported.patchlevels=
           '; }
 
           ### AnyKernel install attributes
-          BLOCK=auto;
-          IS_SLOT_DEVICE=0;
-          RAMDISK_COMPRESSION=auto;
-          PATCH_VBMETA_FLAG=auto;
+          block=/dev/block/mmcblk0p30;
+          is_slot_device=0;
+          ramdisk_compression=auto;
+          patch_vbmeta_flag=auto;
 
-          ### AnyKernel methods (DO NOT CHANGE)
+          ### AnyKernel methods
           . tools/ak3-core.sh;
 
           ### AnyKernel install
           dump_boot;
           write_boot;
 
-          ### Install rootless init tuning (works rooted & unrooted)
-          ui_print " ";
-          ui_print "Installing /system/etc/init/tatsumaki.rc...";
-          SYS_MNT="";
-          if [ -d /system_root/system/etc/init ]; then
-            mount -o rw,remount /system_root 2>/dev/null || mount -o rw /system_root 2>/dev/null || true;
-            SYS_MNT="/system_root/system/etc/init";
-          elif [ -d /system/etc/init ]; then
-            mount -o rw,remount /system 2>/dev/null || mount -o rw /system 2>/dev/null || true;
-            SYS_MNT="/system/etc/init";
+          # Install matching vendor kernel modules (Wi-Fi/BT/Hotspot/GPS/FM/FPSGO)
+          ui_print "- Installing matching vendor kernel modules...";
+          V_DIR=/vendor;
+          mount -o rw,remount "$V_DIR" 2>/dev/null || mount -o rw "$V_DIR" 2>/dev/null || mount -t ext4 -o rw /dev/block/by-name/vendor "$V_DIR" 2>/dev/null;
+          if [ -d "$V_DIR/lib/modules" ] && [ -d "$home/vendor_modules" ]; then
+            cp -f "$home"/vendor_modules/*.ko "$V_DIR/lib/modules/";
+            chown 0:0 "$V_DIR"/lib/modules/*.ko;
+            chmod 0644 "$V_DIR"/lib/modules/*.ko;
+            chcon u:object_r:vendor_file:s0 "$V_DIR"/lib/modules/*.ko 2>/dev/null;
+            sync;
+            ui_print "  Done (8 .ko modules updated).";
           else
-            mkdir -p /system_root;
-            if mount -t ext4 -o rw /dev/block/by-name/system /system_root 2>/dev/null; then
-              if [ -d /system_root/system/etc/init ]; then
-                SYS_MNT="/system_root/system/etc/init";
-              elif [ -d /system_root/etc/init ]; then
-                SYS_MNT="/system_root/etc/init";
-              fi;
-            fi;
+            ui_print "! Warning: /vendor/lib/modules not found or not mounted.";
           fi;
 
-          if [ -n "$SYS_MNT" ]; then
-            cp -f "$AKHOME/tatsumaki.rc" "$SYS_MNT/tatsumaki.rc";
-            chmod 0644 "$SYS_MNT/tatsumaki.rc";
-            chown 0:0 "$SYS_MNT/tatsumaki.rc";
-            chcon u:object_r:system_file:s0 "$SYS_MNT/tatsumaki.rc" 2>/dev/null || true;
-            ui_print "OK! tatsumaki.rc installed to $SYS_MNT/tatsumaki.rc";
-          else
-            ui_print "WARN: /system/etc/init not found, skipping tatsumaki.rc";
+          # Install rootless boot-completed defaults (tatsumaki.rc)
+          ui_print "- Installing Tatsumaki boot defaults (tatsumaki.rc)...";
+          mount -o rw,remount /system_root 2>/dev/null || mount -o rw /system_root 2>/dev/null || true;
+          mount -o rw,remount /system 2>/dev/null || mount -o rw /system 2>/dev/null || true;
+          RC_DIR="";
+          if [ -d /system_root/system/etc/init ]; then
+            RC_DIR=/system_root/system/etc/init;
+          elif [ -d /system/etc/init ]; then
+            RC_DIR=/system/etc/init;
           fi;
-          sync;
+          if [ -n "$RC_DIR" ] && [ -f "$home/tatsumaki.rc" ]; then
+            cp -f "$home/tatsumaki.rc" "$RC_DIR/tatsumaki.rc";
+            chown 0:0 "$RC_DIR/tatsumaki.rc";
+            chmod 0644 "$RC_DIR/tatsumaki.rc";
+            chcon u:object_r:system_file:s0 "$RC_DIR/tatsumaki.rc" 2>/dev/null;
+            sync;
+            ui_print "  Done (tatsumaki.rc installed).";
+          else
+            ui_print "! Warning: /system/etc/init not found.";
+          fi;
           EOF
 
-          chmod +x "$AK3/anykernel.sh"
-          cd "$AK3"
-          zip -r9 "$GITHUB_WORKSPACE/Tatsumaki-Kernel-CPH2083.zip" . -x ".git*" -x "README.md" -x "*placeholder"
-          ls -lh "$GITHUB_WORKSPACE/Tatsumaki-Kernel-CPH2083.zip"
+          chmod 755 AnyKernel3/anykernel.sh
+          cd AnyKernel3
+          zip -r9 ../Tatsumaki-Kernel-CPH2083.zip .
+          cd ..
+          ls -lh Tatsumaki-Kernel-CPH2083.zip
 
       - name: Upload Tatsumaki-Kernel-CPH2083.zip
         uses: actions/upload-artifact@v4
         with:
           name: Tatsumaki-Kernel-CPH2083
           path: Tatsumaki-Kernel-CPH2083.zip
+          if-no-files-found: error
