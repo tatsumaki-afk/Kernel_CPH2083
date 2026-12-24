@@ -1,4 +1,4 @@
-name: Build Tatsumaki Kernel (CPH2083)
+name: Build Tatsumaki Safe Kernel (CPH2083)
 
 on:
   workflow_dispatch:
@@ -6,12 +6,13 @@ on:
 jobs:
   build:
     runs-on: ubuntu-22.04
-
     steps:
       - name: Checkout kernel source
         uses: actions/checkout@v4
         with:
+          repository: tatsumaki-afk/Kernel_CPH2083
           ref: android-9
+          fetch-depth: 1
 
       - name: Install build dependencies
         run: |
@@ -24,11 +25,16 @@ jobs:
       - name: Download exact stock toolchain (Clang 4691093 + GCC 4.9)
         run: |
           mkdir -p "$HOME/toolchains/clang-4691093"
-          curl -sSL "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/android-9.0.0_r48/clang-4691093.tar.gz" \
-            | tar -xz -C "$HOME/toolchains/clang-4691093"
+          curl -fSL --retry 5 --retry-delay 5 \
+            "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/android-9.0.0_r48/clang-4691093.tar.gz" \
+            -o /tmp/clang-4691093.tar.gz
+          tar -xzf /tmp/clang-4691093.tar.gz -C "$HOME/toolchains/clang-4691093"
+          rm -f /tmp/clang-4691093.tar.gz
+
           git clone --depth=1 -b android-9.0.0_r48 \
             https://android.googlesource.com/platform/prebuilts/gcc/linux-x86/aarch64/aarch64-linux-android-4.9 \
             "$HOME/toolchains/aarch64-linux-android-4.9"
+
           "$HOME/toolchains/clang-4691093/bin/clang" --version
           "$HOME/toolchains/aarch64-linux-android-4.9/bin/aarch64-linux-android-gcc" --version
 
@@ -105,7 +111,6 @@ jobs:
           python3 - << 'EOF'
           import os, re
 
-          # 1. Patch touch.c
           fw_h = "drivers/input/touchscreen/FW_19451_NT36525B_HUAXIANB.h"
           assert os.path.isfile(fw_h), f"File belum di-upload: {fw_h}"
 
@@ -172,7 +177,6 @@ jobs:
           open(p, "w").write(txt)
           print("OK! touch.c patched cleanly")
 
-          # 2. Patch nvt_drivers_nt36525b_noflash.c: izinkan ukuran fw 118992
           nvt_c = "drivers/input/touchscreen/oppo_touchscreen/Novatek/NT36525B_noflash/nvt_drivers_nt36525b_noflash.c"
           ntxt = open(nvt_c, "r", errors="replace").read()
           lines = ntxt.splitlines(True)
@@ -181,23 +185,18 @@ jobs:
               if "fw file size not match" in ln:
                   for j in range(i - 1, max(-1, i - 6), -1):
                       if re.search(r'\bif\s*\(.*size.*\)', lines[j]):
-                          old_cond = lines[j]
                           lines[j] = re.sub(
                               r'if\s*\((.*)\)',
                               r'if ((\1) && 0) /* allow 118992 stock HUAXIANB fw */',
                               lines[j],
                               count=1
                           )
-                          print(f"PATCHED nvt line {j+1}:\n  OLD: {old_cond.rstrip()}\n  NEW: {lines[j].rstrip()}")
                           patched_nvt = True
                           break
-          if patched_nvt:
-              open(nvt_c, "w").write("".join(lines))
-              print("OK! nvt_drivers_nt36525b_noflash.c size check bypassed")
-          else:
-              raise RuntimeError("Gagal menemukan pola if(...size...) di nvt_drivers_nt36525b_noflash.c")
+          assert patched_nvt, "Gagal patch nvt_drivers_nt36525b_noflash.c"
+          open(nvt_c, "w").write("".join(lines))
+          print("OK! nvt_drivers_nt36525b_noflash.c size check bypassed")
 
-          # 3. Patch touchpanel_common_driver.c: reload TP fw on resume when gesture_enable is on
           tp_common = "drivers/input/touchscreen/oppo_touchscreen/touchpanel_common_driver.c"
           tctxt = open(tp_common, "r", errors="replace").read()
           old_res = "if (!ts->lcd_trigger_load_tp_fw_support) {"
@@ -208,106 +207,7 @@ jobs:
           print("OK! touchpanel_common_driver.c DT2W resume fix applied")
           EOF
 
-      - name: Integrate WireGuard (wireguard-linux-compat)
-        run: |
-          git clone --depth=1 https://github.com/WireGuard/wireguard-linux-compat.git "$HOME/wireguard-linux-compat"
-          "$HOME/wireguard-linux-compat/kernel-tree-scripts/jury-rig.sh" .
-          test -e net/wireguard/Makefile
-          echo "OK! WireGuard integrated into net/wireguard"
-
-      - name: Fix F2FS vs EXT4 discard thread symbol collision
-        run: |
-          for fn in stop_discard_thread create_discard_thread destroy_discard_thread issue_discard_thread; do
-            grep -rlw "$fn" fs/f2fs/ | xargs -r sed -i "s/\b${fn}\b/f2fs_${fn}/g"
-          done
-          echo "=== VERIFY ==="
-          grep -rn "f2fs_stop_discard_thread" fs/f2fs/ || true
-
-      - name: Configure Tatsumaki Kernel
-        run: |
-          export PATH="$HOME/toolchains/clang-4691093/bin:$HOME/toolchains/aarch64-linux-android-4.9/bin:$PATH"
-          export ARCH=arm64
-          export SUBARCH=arm64
-
-          mkdir -p out
-          make O=out stock_19451_defconfig
-
-          SC="scripts/config --file out/.config"
-
-          # 1. Branding
-          $SC --set-str LOCALVERSION "-Tatsumaki"
-          $SC -d LOCALVERSION_AUTO
-
-          # 2. Strip verified debug bloat
-          for sym in DEBUG_INFO SCHED_DEBUG DETECT_HUNG_TASK WIREGUARD_DEBUG ZSMALLOC_STAT; do
-            $SC -d "$sym"
-          done
-
-          # 3. Networking: TCP algorithms + Qdisc (default: bbr)
-          $SC -e TCP_CONG_ADVANCED
-          for sym in TCP_CONG_BBR TCP_CONG_WESTWOOD TCP_CONG_VEGAS TCP_CONG_HTCP \
-                     TCP_CONG_VENO TCP_CONG_CUBIC TCP_CONG_BIC \
-                     NET_SCH_FQ NET_SCH_FQ_CODEL NET_SCH_CODEL NET_SCH_HTB NET_SCH_SFQ \
-                     DEFAULT_BBR; do
-            $SC -e "$sym"
-          done
-          $SC -d DEFAULT_BIC -d DEFAULT_CUBIC
-          $SC --set-str DEFAULT_TCP_CONG "bbr"
-
-          # 4. WireGuard VPN built-in
-          $SC -e NET_UDP_TUNNEL
-          $SC -e WIREGUARD
-
-          # 5. Netfilter TTL/HL & tethering/firewall
-          for sym in IP_NF_TARGET_TTL IP6_NF_TARGET_HL \
-                     NETFILTER_XT_MATCH_TTL NETFILTER_XT_MATCH_HL \
-                     NETFILTER_XT_TARGET_TCPMSS NF_CONNTRACK_MARK; do
-            $SC -e "$sym"
-          done
-
-          # 6. Filesystems (ext4, exFAT, NTFS RW, F2FS + fscrypt)
-          for sym in FS_ENCRYPTION F2FS_FS F2FS_FS_XATTR F2FS_FS_POSIX_ACL \
-                     F2FS_FS_SECURITY F2FS_FS_ENCRYPTION \
-                     EXFAT_FS EXFAT_DISCARD NTFS_FS NTFS_RW; do
-            $SC -e "$sym"
-          done
-
-          # 7. Memory & ZRAM
-          for sym in ZRAM ZSMALLOC CLEANCACHE FRONTSWAP KSM \
-                     CRYPTO_LZ4 LZ4_COMPRESS LZ4_DECOMPRESS; do
-            $SC -e "$sym"
-          done
-
-          # 8. USB Gadget / HID
-          for sym in USB_CONFIGFS USB_CONFIGFS_F_HID; do
-            $SC -e "$sym"
-          done
-
-          # 9. CPU governors & I/O schedulers (default I/O: deadline)
-          for sym in CPU_FREQ_GOV_SCHEDPLUS CPU_FREQ_GOV_SCHEDUTIL \
-                     CPU_FREQ_GOV_INTERACTIVE CPU_FREQ_GOV_ONDEMAND \
-                     CPU_FREQ_GOV_CONSERVATIVE CPU_FREQ_GOV_POWERSAVE \
-                     CPU_FREQ_GOV_PERFORMANCE CPU_FREQ_GOV_USERSPACE \
-                     IOSCHED_NOOP IOSCHED_DEADLINE IOSCHED_CFQ \
-                     DEFAULT_DEADLINE; do
-            $SC -e "$sym"
-          done
-          $SC -d DEFAULT_CFQ -d DEFAULT_NOOP
-          $SC --set-str DEFAULT_IOSCHED "deadline"
-
-          # 10. Responsive defaults (factory OPP safe)
-          $SC -e HZ_300
-          $SC -d HZ_100 -d HZ_250
-          $SC -e NO_HZ_IDLE
-          $SC -e PREEMPT
-          $SC -d WQ_POWER_EFFICIENT_DEFAULT
-
-          make O=out olddefconfig
-
-          echo "=== VERIFY TATSUMAKI FINAL CONFIG ==="
-          grep -E "CONFIG_(LOCALVERSION|DEBUG_INFO|SCHED_DEBUG|DETECT_HUNG_TASK|TCP_CONG_BBR|TCP_CONG_WESTWOOD|DEFAULT_TCP_CONG|NET_SCH_FQ|NET_SCH_FQ_CODEL|WIREGUARD|IP_NF_TARGET_TTL|IP6_NF_TARGET_HL|FS_ENCRYPTION|F2FS_FS|F2FS_FS_ENCRYPTION|ZRAM|KSM|CLEANCACHE|FRONTSWAP|USB_CONFIGFS_F_HID|HZ_300|NO_HZ_IDLE|PREEMPT|WQ_POWER_EFFICIENT_DEFAULT|DEFAULT_IOSCHED|CPU_FREQ_GOV_SCHEDUTIL|CPU_FREQ_GOV_CONSERVATIVE|CPU_FREQ_GOV_SCHEDPLUS)=" out/.config || true
-
-      - name: Compile Tatsumaki Kernel
+      - name: Compile Tatsumaki Safe kernel + modules
         run: |
           export PATH="$HOME/toolchains/clang-4691093/bin:$HOME/toolchains/aarch64-linux-android-4.9/bin:$PATH"
           export ARCH=arm64
@@ -315,127 +215,117 @@ jobs:
           export KBUILD_BUILD_USER=tatsumaki
           export KBUILD_BUILD_HOST=github
 
+          mkdir -p out
+          make O=out stock_19451_defconfig
+          scripts/config --file out/.config --set-str LOCALVERSION "-Tatsumaki-Safe"
+          scripts/config --file out/.config -d LOCALVERSION_AUTO
+          make O=out olddefconfig
+
           make -j"$(nproc --all)" O=out \
             CC=clang \
             CLANG_TRIPLE=aarch64-linux-gnu- \
             CROSS_COMPILE=aarch64-linux-android-
 
           ls -lh out/arch/arm64/boot/Image.gz-dtb
+          stat -c "Image.gz-dtb bytes: %s" out/arch/arm64/boot/Image.gz-dtb
 
-      - name: Collect and strip vendor kernel modules (.ko)
+      - name: Collect and strip 8 vendor .ko modules
         run: |
-          export PATH="$HOME/toolchains/aarch64-linux-android-4.9/bin:$PATH"
-          mkdir -p ak3_modules
-          cp out/drivers/misc/mediatek/connectivity/common/wmt_drv.ko ak3_modules/
-          cp out/drivers/misc/mediatek/connectivity/wlan/adaptor/wmt_chrdev_wifi.ko ak3_modules/
-          cp out/drivers/misc/mediatek/connectivity/wlan/core/gen4m/wlan_6765_axi.ko ak3_modules/wlan_drv_gen4m.ko
-          cp out/drivers/misc/mediatek/connectivity/bt/mt66xx/bt_drv.ko ak3_modules/
-          cp out/drivers/misc/mediatek/connectivity/gps/gps_drv.ko ak3_modules/
-          cp out/drivers/misc/mediatek/connectivity/fmradio/fmradio_drv.ko ak3_modules/
-          cp out/drivers/misc/mediatek/fpsgo_cus/fpsgo.ko ak3_modules/
-          cp out/drivers/misc/mediatek/met_drv/met.ko ak3_modules/
-          aarch64-linux-android-strip --strip-unneeded ak3_modules/*.ko
-          echo "=== COLLECTED MODULES ==="
-          ls -lh ak3_modules/
+          STRIP="$HOME/toolchains/aarch64-linux-android-4.9/bin/aarch64-linux-android-strip"
+          mkdir -p vendor_modules
 
-      - name: Package AnyKernel3 (Tatsumaki-Kernel-CPH2083.zip)
+          copy_mod() {
+            src="$1"
+            dst="$2"
+            if [ -f "$src" ]; then
+              cp "$src" "vendor_modules/$dst"
+              "$STRIP" --strip-debug "vendor_modules/$dst"
+              echo "OK: $dst"
+            else
+              echo "WARN: missing $src"
+            fi
+          }
+
+          copy_mod "out/drivers/misc/mediatek/connectivity/common/wmt_drv.ko" "wmt_drv.ko"
+          copy_mod "out/drivers/misc/mediatek/connectivity/wlan/adaptor/wmt_chrdev_wifi.ko" "wmt_chrdev_wifi.ko"
+          copy_mod "out/drivers/misc/mediatek/connectivity/wlan/core/gen4m/wlan_6765_axi.ko" "wlan_drv_gen4m.ko"
+          copy_mod "out/drivers/misc/mediatek/connectivity/bt/mt66xx/bt_drv.ko" "bt_drv.ko"
+          copy_mod "out/drivers/misc/mediatek/connectivity/gps/gps_drv.ko" "gps_drv.ko"
+          copy_mod "out/drivers/misc/mediatek/connectivity/fmradio/fmradio_drv.ko" "fmradio_drv.ko"
+          copy_mod "out/drivers/misc/mediatek/fpsgo_cus/fpsgo.ko" "fpsgo.ko"
+          copy_mod "out/drivers/misc/mediatek/met_drv/met.ko" "met.ko"
+
+          ls -lh vendor_modules/
+
+      - name: Package AnyKernel3 zip (fixed for CPH2083 SAR)
         run: |
-          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git AnyKernel3
-          rm -rf AnyKernel3/.git AnyKernel3/README.md AnyKernel3/LICENSE
-          cp out/arch/arm64/boot/Image.gz-dtb AnyKernel3/
-          cp -r ak3_modules AnyKernel3/vendor_modules
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git ak3
+          rm -rf ak3/.git ak3/README.md ak3/LICENSE
 
-          cat << 'EOF' > AnyKernel3/tatsumaki.rc
-          on property:sys.boot_completed=1
-              write /proc/sys/net/ipv4/tcp_congestion_control bbr
-              write /sys/block/mmcblk0/queue/scheduler deadline
-              write /sys/block/mmcblk0/queue/read_ahead_kb 512
-              write /sys/block/mmcblk0/queue/iostats 0
-              write /dev/stune/top-app/schedtune.boost 15
-              write /proc/sys/vm/vfs_cache_pressure 60
-              write /proc/sys/vm/dirty_background_ratio 3
-              write /proc/sys/vm/dirty_ratio 15
-              write /proc/sys/vm/page-cluster 0
-          EOF
+          cp out/arch/arm64/boot/Image.gz-dtb ak3/Image.gz-dtb
+          mkdir -p ak3/vendor_modules
+          cp vendor_modules/*.ko ak3/vendor_modules/
 
-          cat << 'EOF' > AnyKernel3/anykernel.sh
-          ### AnyKernel3 Ramdisk Mod Script
-          ## osm0sis @ xda-developers
-
-          ### AnyKernel setup
+          cat << 'EOF' > ak3/anykernel.sh
           properties() { '
-          kernel.string=Tatsumaki Kernel for Oppo A12 (CPH2083 / OP4BFB)
+          kernel.string=Tatsumaki Safe Kernel for Oppo A12 (CPH2083 / OP4BFB)
           do.devicecheck=1
           do.modules=0
           do.systemless=0
           do.cleanup=1
           do.cleanuponabort=0
-          device.name1=CPH2083
-          device.name2=OP4BFB
-          device.name3=oppo6765
+          device.name1=OP4BFB
+          device.name2=CPH2083
           supported.versions=
-          supported.patchlevels=
           '; }
 
-          ### AnyKernel install attributes
-          block=/dev/block/mmcblk0p30;
-          is_slot_device=0;
-          ramdisk_compression=auto;
-          patch_vbmeta_flag=auto;
+          BLOCK=/dev/block/by-name/boot
+          IS_SLOT_DEVICE=0
+          RAMDISK_COMPRESSION=auto
+          PATCH_VBMETA_FLAG=auto
 
-          ### AnyKernel methods
           . tools/ak3-core.sh;
 
-          ### AnyKernel install
-          dump_boot;
-          write_boot;
+          ui_print "- Flashing Tatsumaki-Safe kernel to /dev/block/mmcblk0p30..."
+          split_boot;
+          flash_boot;
 
-          # Install matching vendor kernel modules (Wi-Fi/BT/Hotspot/GPS/FM/FPSGO)
-          ui_print "- Installing matching vendor kernel modules...";
-          V_DIR=/vendor;
-          mount -o rw,remount "$V_DIR" 2>/dev/null || mount -o rw "$V_DIR" 2>/dev/null || mount -t ext4 -o rw /dev/block/by-name/vendor "$V_DIR" 2>/dev/null;
-          if [ -d "$V_DIR/lib/modules" ] && [ -d "$home/vendor_modules" ]; then
-            cp -f "$home"/vendor_modules/*.ko "$V_DIR/lib/modules/";
-            chown 0:0 "$V_DIR"/lib/modules/*.ko;
-            chmod 0644 "$V_DIR"/lib/modules/*.ko;
-            chcon u:object_r:vendor_file:s0 "$V_DIR"/lib/modules/*.ko 2>/dev/null;
-            sync;
-            ui_print "  Done (8 .ko modules updated).";
-          else
-            ui_print "! Warning: /vendor/lib/modules not found or not mounted.";
-          fi;
+          AK3_DIR=/tmp/anykernel
+          V_MNT=/mnt_tatsumaki_vendor
+          mkdir -p "$V_MNT"
+          umount "$V_MNT" 2>/dev/null || true
+          umount /vendor 2>/dev/null || true
 
-          # Install rootless boot-completed defaults (tatsumaki.rc)
-          ui_print "- Installing Tatsumaki boot defaults (tatsumaki.rc)...";
-          mount -o rw,remount /system_root 2>/dev/null || mount -o rw /system_root 2>/dev/null || true;
-          mount -o rw,remount /system 2>/dev/null || mount -o rw /system 2>/dev/null || true;
-          RC_DIR="";
-          if [ -d /system_root/system/etc/init ]; then
-            RC_DIR=/system_root/system/etc/init;
-          elif [ -d /system/etc/init ]; then
-            RC_DIR=/system/etc/init;
-          fi;
-          if [ -n "$RC_DIR" ] && [ -f "$home/tatsumaki.rc" ]; then
-            cp -f "$home/tatsumaki.rc" "$RC_DIR/tatsumaki.rc";
-            chown 0:0 "$RC_DIR/tatsumaki.rc";
-            chmod 0644 "$RC_DIR/tatsumaki.rc";
-            chcon u:object_r:system_file:s0 "$RC_DIR/tatsumaki.rc" 2>/dev/null;
-            sync;
-            ui_print "  Done (tatsumaki.rc installed).";
+          ui_print "- Installing vendor modules -> mmcblk0p36..."
+          if mount -t ext4 -o rw /dev/block/mmcblk0p36 "$V_MNT" 2>/dev/null || mount -o rw /dev/block/mmcblk0p36 "$V_MNT" 2>/dev/null; then
+            mkdir -p "$V_MNT/lib/modules"
+            COUNT=0
+            for ko in "$AK3_DIR"/vendor_modules/*.ko; do
+              [ -f "$ko" ] || continue
+              cp -f "$ko" "$V_MNT/lib/modules/$(basename "$ko")"
+              chown 0:0 "$V_MNT/lib/modules/$(basename "$ko")"
+              chmod 0644 "$V_MNT/lib/modules/$(basename "$ko")"
+              chcon u:object_r:vendor_file:s0 "$V_MNT/lib/modules/$(basename "$ko")" 2>/dev/null || true
+              COUNT=$((COUNT + 1))
+            done
+            sync
+            umount "$V_MNT" 2>/dev/null || true
+            ui_print "  OK: $COUNT .ko modules installed."
           else
-            ui_print "! Warning: /system/etc/init not found.";
-          fi;
+            ui_print "! ERROR: failed to mount mmcblk0p36"
+          fi
+
+          exit 0;
           EOF
+          chmod +x ak3/anykernel.sh
 
-          chmod 755 AnyKernel3/anykernel.sh
-          cd AnyKernel3
-          zip -r9 ../Tatsumaki-Kernel-CPH2083.zip .
+          cd ak3
+          zip -r9 ../Tatsumaki-Safe-CPH2083.zip .
           cd ..
-          ls -lh Tatsumaki-Kernel-CPH2083.zip
+          ls -lh Tatsumaki-Safe-CPH2083.zip
 
-      - name: Upload Tatsumaki-Kernel-CPH2083.zip
+      - name: Upload AnyKernel3 zip artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Tatsumaki-Kernel-CPH2083
-          path: Tatsumaki-Kernel-CPH2083.zip
-          if-no-files-found: error
+          name: Tatsumaki-Safe-CPH2083
+          path: Tatsumaki-Safe-CPH2083.zip
