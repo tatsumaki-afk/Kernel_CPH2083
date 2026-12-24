@@ -265,11 +265,9 @@ jobs:
 
           curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh" | bash -s legacy
 
-          # Diagnostics + bypass strict data_app_magic check (Issue #1655)
-          echo "=== KSU reboot hook references ==="
-          grep -rn "ksu_handle_sys_reboot" KernelSU-Next/kernel/ || true
-          echo "=== throne_tracker data_app_magic ==="
-          grep -rn "data_app_magic" KernelSU-Next/kernel/manager/throne_tracker.c || true
+          # Bypass strict data_app_magic check (Issue #1655) + dump & instrument apk_sign.c
+          echo "=== apk_sign.c (summary) ==="
+          nl -ba KernelSU-Next/kernel/manager/apk_sign.c | tail -n 120 || true
 
           python3 - << 'EOF'
           import re
@@ -283,8 +281,21 @@ jobs:
           if n:
               open(p, "w").write(t2)
               print(f"OK: bypassed {n} data_app_magic check(s) in throne_tracker.c")
-          else:
-              print("INFO: no s_magic != data_app_magic pattern matched")
+
+          # Add temporary [KSUDBG] logging in apk_sign.c (only on return false;)
+          sp = "KernelSU-Next/kernel/manager/apk_sign.c"
+          lines = open(sp, "r").read().splitlines(True)
+          out = []
+          patched = 0
+          for i, ln in enumerate(lines, 1):
+              m = re.match(r'^(\s*)return\s+false;\s*$', ln)
+              if m:
+                  ind = m.group(1)
+                  out.append(f'{ind}pr_info("[KSUDBG] apk_sign.c:%d return false\\n", {i});\n')
+                  patched += 1
+              out.append(ln)
+          open(sp, "w").write("".join(out))
+          print(f"OK: instrumented {patched} return false in apk_sign.c")
           EOF
 
           # Global 4.9 compatibility header injected into all KSU units via Kbuild
@@ -501,13 +512,31 @@ jobs:
               print("OK: kernel/reboot.c patched")
           EOF
 
-      - name: Add temporary [MODDBG] logging for silent -ENOEXEC in kernel/module.c
+      - name: Add detailed [MODDBG] logging for bad vermagic in kernel/module.c
         run: |
           python3 - << 'EOF'
           import re
 
           p = "kernel/module.c"
           txt = open(p, "r").read()
+
+          old_b = 'const char *modmagic = get_modinfo(info, "vermagic");'
+          new_b = (
+              'const char *modmagic = get_modinfo(info, "vermagic");\n'
+              '\tif (!modmagic) {\n'
+              '\t\tElf_Shdr *_is = &info->sechdrs[info->index.info];\n'
+              '\t\tpr_err("[MODDBG] %s: flags=%d idx_info=%u sh_off=%llu sh_sz=%llu sh_addr=%p sh_flags=%llx str=\'%.*s\'\\n",\n'
+              '\t\t       mod->name, flags, info->index.info,\n'
+              '\t\t       (unsigned long long)_is->sh_offset,\n'
+              '\t\t       (unsigned long long)_is->sh_size,\n'
+              '\t\t       (void *)_is->sh_addr,\n'
+              '\t\t       (unsigned long long)_is->sh_flags,\n'
+              '\t\t       _is->sh_size > 48 ? 48 : (int)_is->sh_size,\n'
+              '\t\t       _is->sh_addr ? (char *)_is->sh_addr : "");\n'
+              '\t}'
+          )
+          assert old_b in txt, "modmagic line not found"
+          txt = txt.replace(old_b, new_b, 1)
 
           txt, n1 = re.subn(
               r'(#else\s*\n)(\s*)(return\s+-ENOEXEC;)',
@@ -516,21 +545,8 @@ jobs:
               count=1
           )
           assert n1 == 1, f"try_to_force_load match count={n1}"
-
-          m = re.search(r'static int elf_header_check\(struct load_info \*info\)\s*\{.*?\n\}', txt, flags=re.S)
-          if m:
-              blk = m.group(0)
-              blk2 = re.sub(
-                  r'(\s*)(return\s+-ENOEXEC;)',
-                  r'\1{ pr_err("[MODDBG] elf_header_check fail: len=%lu type=%u mach=%u shent=%u shoff=%llu shnum=%u\\n", info->len, info->hdr->e_type, info->hdr->e_machine, info->hdr->e_shentsize, (unsigned long long)info->hdr->e_shoff, info->hdr->e_shnum); \2 }',
-                  blk
-              )
-              txt = txt[:m.start()] + blk2 + txt[m.end():]
-              print("OK! kernel/module.c [MODDBG] added to try_to_force_load + elf_header_check")
-          else:
-              print("WARN: elf_header_check block not matched, try_to_force_load patched")
-
           open(p, "w").write(txt)
+          print("OK! kernel/module.c detailed [MODDBG] applied")
           EOF
 
       - name: Configure Tatsumaki-KSU-Next (no modversions, debug on)
