@@ -1,231 +1,78 @@
-name: Build Kernel CPH2083 (Stock Toolchain)
+name: Inspect DT2W Resume
 
 on:
   workflow_dispatch:
 
 jobs:
-  build:
+  inspect:
     runs-on: ubuntu-22.04
-
     steps:
       - name: Checkout kernel source
         uses: actions/checkout@v4
         with:
           ref: android-9
-          fetch-depth: 1
 
-      - name: Install build dependencies
+      - name: Dump LCM suspend/resume & TP resume logic
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            bc bison build-essential ccache cpio curl flex git \
-            libelf-dev libncurses5 libncurses5-dev libssl-dev libtinfo5 \
-            lzop python3 rsync zip zlib1g-dev
+          python3 - << 'EOF' > dt2w_inspect.txt
+          import glob, os
 
-      - name: Download exact stock toolchain (Clang 4691093 + GCC 4.9)
-        run: |
-          mkdir -p "$HOME/toolchains/clang-4691093"
-          curl -sSL "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/android-9.0.0_r48/clang-4691093.tar.gz" \
-            | tar -xz -C "$HOME/toolchains/clang-4691093"
-          git clone --depth=1 -b android-9.0.0_r48 \
-            https://android.googlesource.com/platform/prebuilts/gcc/linux-x86/aarch64/aarch64-linux-android-4.9 \
-            "$HOME/toolchains/aarch64-linux-android-4.9"
-          "$HOME/toolchains/clang-4691093/bin/clang" --version
-          "$HOME/toolchains/aarch64-linux-android-4.9/bin/aarch64-linux-android-gcc" --version
+          def dump_file(path, keywords=None, ctx=18, max_lines=350):
+              print(f"\n==================== {path} ====================")
+              if not os.path.isfile(path):
+                  print("MISSING")
+                  return
+              lines = open(path, "r", errors="replace").readlines()
+              print(f"(total lines: {len(lines)})")
+              if not keywords:
+                  for i, ln in enumerate(lines[:max_lines], 1):
+                      print(f"{i:4d}: {ln}", end="")
+                  return
+              shown = set()
+              for i, ln in enumerate(lines):
+                  if any(k in ln for k in keywords):
+                      for j in range(max(0, i - 4), min(len(lines), i + ctx)):
+                          shown.add(j)
+              prev = -2
+              for j in sorted(shown):
+                  if j > prev + 1:
+                      print("  ...")
+                  print(f"{j+1:4d}: {lines[j]}", end="")
+                  prev = j
 
-      - name: Patch missing nt36525b_huaxianB LCM and filter CONFIG_CUSTOM_KERNEL_LCM
-        run: |
-          python3 - << 'EOF'
-          import os, re, shutil, glob
+          # 1. LCM huaxian
+          for p in sorted(glob.glob("drivers/misc/mediatek/lcm/nt36525b_huaxian_hdp_dsi_vdo/*.c")):
+              dump_file(p, keywords=[
+                  "lcm_suspend", "lcm_resume", "lcm_init",
+                  "gesture", "SET_RESET_PIN", "reset_pin",
+                  "lcd_power", "tp_gesture", "double_tap", "bias"
+              ], ctx=22)
 
-          lcm_dir = "drivers/misc/mediatek/lcm"
-          target = "nt36525b_huaxianB_hdp_dsi_vdo"
-          target_path = os.path.join(lcm_dir, target)
-          fallback_src = os.path.join(lcm_dir, "nt36525b_huaxian_hdp_dsi_vdo")
+          # 2. touchpanel_common_driver.c
+          tp_common = "drivers/input/touchscreen/oppo_touchscreen/touchpanel_common_driver.c"
+          dump_file(tp_common, keywords=[
+              "tp_suspend(", "tp_resume(", "speedup_resume(",
+              "skip_reset_in_resume", "gesture_enable",
+              "fw_update_in_resume", "tp_resume_work"
+          ], ctx=20)
 
-          if not os.path.isdir(target_path):
-              case_match = None
-              for d in os.listdir(lcm_dir):
-                  if d.lower() == target.lower() and os.path.isdir(os.path.join(lcm_dir, d)):
-                      case_match = os.path.join(lcm_dir, d)
-                      break
-              if case_match:
-                  shutil.copytree(case_match, target_path)
-                  for f in glob.glob(os.path.join(target_path, "*")):
-                      if os.path.isfile(f):
-                          txt = open(f, "r", errors="replace").read()
-                          txt = txt.replace(os.path.basename(case_match), target)
-                          open(f, "w").write(txt)
-              elif os.path.isdir(fallback_src):
-                  shutil.copytree(fallback_src, target_path)
-                  for fn in os.listdir(target_path):
-                      old_f = os.path.join(target_path, fn)
-                      if not os.path.isfile(old_f):
-                          continue
-                      txt = open(old_f, "r", errors="replace").read()
-                      txt = txt.replace("nt36525b_huaxian_hdp_dsi_vdo", target)
-                      new_fn = fn.replace("nt36525b_huaxian_hdp_dsi_vdo", target)
-                      new_f = os.path.join(target_path, new_fn)
-                      open(new_f, "w").write(txt)
-                      if new_f != old_f:
-                          os.remove(old_f)
-
-                  for lst in [
-                      os.path.join(lcm_dir, "mt65xx_lcm_list.c"),
-                      os.path.join(lcm_dir, "mt65xx_lcm_list.h"),
-                      os.path.join(lcm_dir, "inc/lcm_drv.h"),
-                  ]:
-                      if not os.path.isfile(lst):
-                          continue
-                      txt = open(lst, "r", errors="replace").read()
-                      if target in txt:
-                          continue
-                      if "nt36525b_huaxian_hdp_dsi_vdo" in txt:
-                          new_lines = []
-                          for line in txt.splitlines(True):
-                              new_lines.append(line)
-                              if "nt36525b_huaxian_hdp_dsi_vdo" in line:
-                                  new_lines.append(line.replace("nt36525b_huaxian_hdp_dsi_vdo", target))
-                          open(lst, "w").write("".join(new_lines))
-
-          defcfg = "arch/arm64/configs/stock_19451_defconfig"
-          txt = open(defcfg, "r").read()
-          def filt(m):
-              panels = m.group(1).split()
-              kept = [p for p in panels if os.path.isfile(os.path.join(lcm_dir, p, "Makefile"))]
-              dropped = [p for p in panels if p not in kept]
-              print("LCM kept   :", " ".join(kept))
-              print("LCM dropped:", " ".join(dropped))
-              return f'CONFIG_CUSTOM_KERNEL_LCM="{" ".join(kept)}"'
-          txt2 = re.sub(r'CONFIG_CUSTOM_KERNEL_LCM="([^"]*)"', filt, txt)
-          open(defcfg, "w").write(txt2)
-          EOF
-
-      - name: Patch touch.c (chip_name + HUAXIANB) and nvt fw size check (118992)
-        run: |
-          python3 - << 'EOF'
-          import os, re
-
-          # 1. Patch touch.c
-          fw_h = "drivers/input/touchscreen/FW_19451_NT36525B_HUAXIANB.h"
-          assert os.path.isfile(fw_h), f"File belum di-upload: {fw_h}"
-
-          p = "drivers/input/touchscreen/touch.c"
-          txt = open(p, "r").read()
-
-          old_inc = '#include "touch.h"\n'
-          new_inc = '#include "touch.h"\n#include "FW_19451_NT36525B_HUAXIANB.h"\n'
-          assert old_inc in txt, "old_inc tidak ditemukan"
-          txt = txt.replace(old_inc, new_inc, 1)
-
-          old_enum = "    nt36525b_hlt,\n"
-          new_enum = "    nt36525b_hlt,\n    nt36525b_huaxian,\n    nt36525b_huaxianb,\n"
-          assert old_enum in txt, "old_enum tidak ditemukan"
-          txt = txt.replace(old_enum, new_enum, 1)
-
-          old_match = '    if (strstr(saved_command_line, "nt36525b_hdp_dsi_vdo_hlt_al2350")) {\n'
-          new_match = (
-              '    if (strstr(saved_command_line, "nt36525b_huaxianB_hdp_dsi_vdo")) {\n'
-              '        g_tp_dev_vendor = TP_HLT;\n'
-              '        tp_used_index = nt36525b_huaxianb;\n'
-              '        return NT36525B;\n'
-              '    }\n\n'
-              '    if (strstr(saved_command_line, "nt36525b_huaxian_hdp_dsi_vdo")) {\n'
-              '        g_tp_dev_vendor = TP_HLT;\n'
-              '        tp_used_index = nt36525b_huaxian;\n'
-              '        return NT36525B;\n'
-              '    }\n\n'
-              + old_match
-          )
-          assert old_match in txt, "old_match tidak ditemukan"
-          txt = txt.replace(old_match, new_match, 1)
-
-          old_vendor = '    vendor = GET_TP_DEV_NAME(panel_data->tp_type);\n'
-          new_vendor = (
-              '    vendor = GET_TP_DEV_NAME(panel_data->tp_type);\n'
-              '    if (tp_used_index == nt36525b_huaxianb) {\n'
-              '        vendor = "HUAXIANB";\n'
-              '        if (!panel_data->chip_name)\n'
-              '            panel_data->chip_name = "NF_NT36525B";\n'
-              '    } else if (tp_used_index == nt36525b_huaxian) {\n'
-              '        vendor = "HUAXIAN";\n'
-              '        if (!panel_data->chip_name)\n'
-              '            panel_data->chip_name = "NF_NT36525B";\n'
-              '    }\n'
-          )
-          assert old_vendor in txt, "old_vendor tidak ditemukan"
-          txt = txt.replace(old_vendor, new_vendor, 1)
-
-          old_fw = '    }else {\n        panel_data->firmware_headfile.firmware_data = NULL;\n'
-          new_fw = (
-              '    } else if (tp_used_index == nt36525b_huaxianb) {\n'
-              '        memcpy(panel_data->manufacture_info.version, "FA206BH", 7);\n'
-              '        panel_data->firmware_headfile.firmware_data = FW_19451_NT36525B_HUAXIANB;\n'
-              '        panel_data->firmware_headfile.firmware_size = sizeof(FW_19451_NT36525B_HUAXIANB);\n'
-              '    } else if (tp_used_index == nt36525b_huaxian) {\n'
-              '        memcpy(panel_data->manufacture_info.version, "FA206HX", 7);\n'
-              '        panel_data->firmware_headfile.firmware_data = FW_19451_NT36525B_HUAXIANB;\n'
-              '        panel_data->firmware_headfile.firmware_size = sizeof(FW_19451_NT36525B_HUAXIANB);\n'
-              + old_fw
-          )
-          assert old_fw in txt, "old_fw tidak ditemukan"
-          txt = txt.replace(old_fw, new_fw, 1)
-          open(p, "w").write(txt)
-          print("OK! touch.c patched cleanly")
-
-          # 2. Patch nvt_drivers_nt36525b_noflash.c: izinkan ukuran fw 118992
+          # 3. nvt_drivers_nt36525b_noflash.c
           nvt_c = "drivers/input/touchscreen/oppo_touchscreen/Novatek/NT36525B_noflash/nvt_drivers_nt36525b_noflash.c"
-          ntxt = open(nvt_c, "r", errors="replace").read()
-          lines = ntxt.splitlines(True)
-          print("=== Baris sekitar 'fw file size not match' di nvt_drivers_nt36525b_noflash.c ===")
-          patched_nvt = False
-          for i, ln in enumerate(lines):
-              if "fw file size not match" in ln:
-                  start = max(0, i - 5)
-                  end = min(len(lines), i + 6)
-                  for j in range(start, end):
-                      print(f"  {j+1}: {lines[j].rstrip()}")
-                  # Cari if (fw_size ...) atau if (fw->size ...) tepat sebelum pesan error
-                  for j in range(i - 1, max(-1, i - 6), -1):
-                      if re.search(r"if\s*\(.*size.*\)", lines[j]) and "118992" not in lines[j]:
-                          old_cond = lines[j]
-                          lines[j] = re.sub(
-                              r"if\s*\((.+)\)",
-                              r"if ((\1) && 0) /* allow 118992 stock HUAXIANB fw */",
-                              old_cond,
-                              count=1
-                          )
-                          print(f"  PATCHED line {j+1}:\n    OLD: {old_cond.rstrip()}\n    NEW: {lines[j].rstrip()}")
-                          patched_nvt = True
-                          break
-          if patched_nvt:
-              open(nvt_c, "w").write("".join(lines))
-              print("OK! nvt_drivers_nt36525b_noflash.c size check bypassed for stock 118992 fw")
-          else:
-              print("WARN: Pola if(...size...) tidak otomatis ter-patch, cek log baris di atas!")
+          dump_file(nvt_c, keywords=[
+              "nvt_enable_black_gesture(", "nvt_resume(", "nvt_suspend(",
+              "nvt_reset(", "nvt_fw_update_sub(", "nvt_bootloader_reset_noflash(",
+              "skip_reset_in_resume", "esd_handle", "reset_for_gesture"
+          ], ctx=20)
+
+          # 4. Also check other nt36525b LCM drivers for comparison
+          print("\n==================== OTHER NT36525B LCM FILES ====================")
+          for d in sorted(glob.glob("drivers/misc/mediatek/lcm/*nt36525*")):
+              print(" ", d)
           EOF
+          ls -lh dt2w_inspect.txt
 
-      - name: Compile kernel
-        run: |
-          export PATH="$HOME/toolchains/clang-4691093/bin:$HOME/toolchains/aarch64-linux-android-4.9/bin:$PATH"
-          export ARCH=arm64
-          export SUBARCH=arm64
-          export KBUILD_BUILD_USER=tatsumaki
-          export KBUILD_BUILD_HOST=github
-
-          mkdir -p out
-          make O=out stock_19451_defconfig
-          make -j"$(nproc --all)" O=out \
-            CC=clang \
-            CLANG_TRIPLE=aarch64-linux-gnu- \
-            CROSS_COMPILE=aarch64-linux-android-
-
-          ls -lh out/arch/arm64/boot/Image.gz-dtb
-
-      - name: Upload Image.gz-dtb artifact
+      - name: Upload dt2w_inspect.txt
         uses: actions/upload-artifact@v4
         with:
-          name: Image.gz-dtb-CPH2083
-          path: |
-            out/arch/arm64/boot/Image.gz-dtb
-            out/.config
+          name: dt2w_inspect
+          path: dt2w_inspect.txt
