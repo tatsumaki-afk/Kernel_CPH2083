@@ -29,6 +29,33 @@ jobs:
           "$HOME/toolchain/clang/bin/clang" --version | head -n 2
           "$HOME/toolchain/gcc64/bin/aarch64-linux-android-gcc" --version | head -n 1
 
+      - name: Fix broken //FIXME flags in kernel/module.c
+        run: |
+          python3 - << 'EOF'
+          p = "kernel/module.c"
+          txt = open(p, "r").read()
+          old_blk = (
+              "\t//FIXME\n"
+              "\tflags |= MODULE_INIT_IGNORE_MODVERSIONS;\n"
+              "\tflags |= MODULE_INIT_IGNORE_VERMAGIC;\n"
+          )
+          if old_blk in txt:
+              txt = txt.replace(old_blk, "\t/* removed broken FIXME that blocked all .ko loading */\n", 1)
+              open(p, "w").write(txt)
+              print("OK: removed //FIXME IGNORE_MODVERSIONS + IGNORE_VERMAGIC from kernel/module.c")
+          else:
+              import re
+              txt2, n = re.subn(
+                  r'^[ \t]*flags\s*\|=\s*MODULE_INIT_IGNORE_(MODVERSIONS|VERMAGIC);\s*\n',
+                  '',
+                  txt,
+                  flags=re.M
+              )
+              assert n == 2, f"Expected 2 IGNORE_* lines, removed {n}"
+              open(p, "w").write(txt2)
+              print(f"OK: removed {n} IGNORE_* lines from kernel/module.c")
+          EOF
+
       - name: Patch missing nt36525b_huaxianB LCM and filter CONFIG_CUSTOM_KERNEL_LCM
         run: |
           python3 - << 'EOF'
@@ -265,9 +292,8 @@ jobs:
 
           curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh" | bash -s legacy
 
-          # Bypass strict data_app_magic check (Issue #1655) + dump & instrument apk_sign.c
-          echo "=== apk_sign.c (summary) ==="
-          nl -ba KernelSU-Next/kernel/manager/apk_sign.c | tail -n 120 || true
+          echo "=== apk_sign.c (top 255 lines) ==="
+          nl -ba KernelSU-Next/kernel/manager/apk_sign.c | sed -n '1,255p' || true
 
           python3 - << 'EOF'
           import re
@@ -281,21 +307,6 @@ jobs:
           if n:
               open(p, "w").write(t2)
               print(f"OK: bypassed {n} data_app_magic check(s) in throne_tracker.c")
-
-          # Add temporary [KSUDBG] logging in apk_sign.c (only on return false;)
-          sp = "KernelSU-Next/kernel/manager/apk_sign.c"
-          lines = open(sp, "r").read().splitlines(True)
-          out = []
-          patched = 0
-          for i, ln in enumerate(lines, 1):
-              m = re.match(r'^(\s*)return\s+false;\s*$', ln)
-              if m:
-                  ind = m.group(1)
-                  out.append(f'{ind}pr_info("[KSUDBG] apk_sign.c:%d return false\\n", {i});\n')
-                  patched += 1
-              out.append(ln)
-          open(sp, "w").write("".join(out))
-          print(f"OK: instrumented {patched} return false in apk_sign.c")
           EOF
 
           # Global 4.9 compatibility header injected into all KSU units via Kbuild
@@ -512,49 +523,8 @@ jobs:
               print("OK: kernel/reboot.c patched")
           EOF
 
-      - name: Add detailed [MODDBG] logging for bad vermagic in kernel/module.c
+      - name: Configure Tatsumaki-KSU-Next (stock-compatible vermagic + modversions)
         run: |
-          python3 - << 'EOF'
-          import re
-
-          p = "kernel/module.c"
-          txt = open(p, "r").read()
-
-          old_b = 'const char *modmagic = get_modinfo(info, "vermagic");'
-          new_b = (
-              'const char *modmagic = get_modinfo(info, "vermagic");\n'
-              '\tif (!modmagic) {\n'
-              '\t\tElf_Shdr *_is = &info->sechdrs[info->index.info];\n'
-              '\t\tpr_err("[MODDBG] %s: flags=%d idx_info=%u sh_off=%llu sh_sz=%llu sh_addr=%p sh_flags=%llx str=\'%.*s\'\\n",\n'
-              '\t\t       mod->name, flags, info->index.info,\n'
-              '\t\t       (unsigned long long)_is->sh_offset,\n'
-              '\t\t       (unsigned long long)_is->sh_size,\n'
-              '\t\t       (void *)_is->sh_addr,\n'
-              '\t\t       (unsigned long long)_is->sh_flags,\n'
-              '\t\t       _is->sh_size > 48 ? 48 : (int)_is->sh_size,\n'
-              '\t\t       _is->sh_addr ? (char *)_is->sh_addr : "");\n'
-              '\t}'
-          )
-          assert old_b in txt, "modmagic line not found"
-          txt = txt.replace(old_b, new_b, 1)
-
-          txt, n1 = re.subn(
-              r'(#else\s*\n)(\s*)(return\s+-ENOEXEC;)',
-              r'\1\2pr_err("[MODDBG] try_to_force_load(%s, %s)\\n", mod ? mod->name : "null", reason ? reason : "null");\n\2\3',
-              txt,
-              count=1
-          )
-          assert n1 == 1, f"try_to_force_load match count={n1}"
-          open(p, "w").write(txt)
-          print("OK! kernel/module.c detailed [MODDBG] applied")
-          EOF
-
-      - name: Configure Tatsumaki-KSU-Next (no modversions, debug on)
-        run: |
-          echo "=== Kconfig select MODVERSIONS ==="
-          grep -rn "select MODVERSIONS" --include="Kconfig*" . || true
-          grep -rl "select MODVERSIONS" --include="Kconfig*" . | xargs -r sed -i 's/select MODVERSIONS/# select MODVERSIONS/g'
-
           export PATH="$HOME/toolchain/clang/bin:$HOME/toolchain/gcc64/bin:$PATH"
           export ARCH=arm64
           export SUBARCH=arm64
@@ -567,8 +537,8 @@ jobs:
             --enable CONFIG_KSU \
             --enable CONFIG_KSU_DEBUG \
             --disable CONFIG_KSU_KPROBE_HOOKS \
-            --disable CONFIG_MODVERSIONS \
-            --set-str CONFIG_LOCALVERSION "-Tatsumaki-KSUN"
+            --enable CONFIG_MODVERSIONS \
+            --set-str CONFIG_LOCALVERSION ""
 
           make O=out ARCH=arm64 CC=clang \
             CLANG_TRIPLE=aarch64-linux-gnu- \
@@ -577,9 +547,9 @@ jobs:
 
           echo "=== FINAL CONFIG CHECK ==="
           grep -E "CONFIG_LOCALVERSION=|CONFIG_KSU|CONFIG_MODVERSIONS|CONFIG_MODULE_SIG|CONFIG_MODULES=" out/.config
-          ! grep -q "^CONFIG_MODVERSIONS=y" out/.config
+          grep -q "^CONFIG_MODVERSIONS=y" out/.config
 
-      - name: Compile Tatsumaki-KSU-Next Kernel & Modules
+      - name: Compile Tatsumaki-KSU-Next Kernel
         run: |
           export PATH="$HOME/toolchain/clang/bin:$HOME/toolchain/gcc64/bin:$PATH"
           export ARCH=arm64
@@ -590,42 +560,18 @@ jobs:
             CC=clang \
             CLANG_TRIPLE=aarch64-linux-gnu- \
             CROSS_COMPILE=aarch64-linux-android- \
-            Image.gz-dtb modules
+            Image.gz-dtb
           ls -lh out/arch/arm64/boot/Image.gz-dtb
 
-      - name: Package Tatsumaki-KSU-Next AnyKernel3 Zip
+      - name: Package Clean Tatsumaki-KSU-Next AnyKernel3 Zip (no /vendor touch)
         run: |
           git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git anykernel
           cp out/arch/arm64/boot/Image.gz-dtb anykernel/
-          mkdir -p anykernel/vendor_modules
-
-          STRIP="$HOME/toolchain/gcc64/bin/aarch64-linux-android-strip"
-          copy_mod() {
-            local src="$1"
-            local dst="anykernel/vendor_modules/$2"
-            if [ -f "$src" ]; then
-              cp "$src" "$dst"
-              "$STRIP" --strip-debug "$dst"
-              echo "OK: $2 ($(stat -c%s "$dst") B)"
-              strings "$dst" | grep -m1 "^vermagic="
-            else
-              echo "WARN: tidak ditemukan $src"
-            fi
-          }
-
-          copy_mod out/drivers/misc/mediatek/connectivity/common/wmt_drv.ko wmt_drv.ko
-          copy_mod out/drivers/misc/mediatek/connectivity/wlan/adaptor/wmt_chrdev_wifi.ko wmt_chrdev_wifi.ko
-          copy_mod out/drivers/misc/mediatek/connectivity/wlan/core/gen4m/wlan_6765_axi.ko wlan_drv_gen4m.ko
-          copy_mod out/drivers/misc/mediatek/connectivity/bt/mt66xx/bt_drv.ko bt_drv.ko
-          copy_mod out/drivers/misc/mediatek/connectivity/gps/gps_drv.ko gps_drv.ko
-          copy_mod out/drivers/misc/mediatek/connectivity/fmradio/fmradio_drv.ko fmradio_drv.ko
-          copy_mod out/drivers/misc/mediatek/fpsgo_cus/fpsgo.ko fpsgo.ko
-          copy_mod out/drivers/misc/mediatek/met_drv/met.ko met.ko
 
           cat > anykernel/anykernel.sh << 'EOF'
           ### AnyKernel3 Ramdisk Mod Script
           properties() { '
-          kernel.string=Tatsumaki-KSU-Next CPH2083 (legacy manual hooks)
+          kernel.string=Tatsumaki-KSU-Next CPH2083 (clean, stock /vendor compatible)
           do.devicecheck=0
           do.modules=0
           do.systemless=0
@@ -644,38 +590,7 @@ jobs:
 
           split_boot;
           flash_boot;
-
-          ui_print "Installing matching vendor kernel modules...";
-          DEV=/dev/block/mmcblk0p36
-          MNT=$(grep -m1 "^$DEV " /proc/mounts | awk '{print $2}')
-          NEED_UMOUNT=0
-          if [ -n "$MNT" ]; then
-            ui_print "Vendor already mounted at $MNT, remounting rw...";
-            mount -o remount,rw "$MNT" 2>&1 || ui_print "WARN: remount rw gagal di $MNT"
-          else
-            MNT=/tmp/vendor_mnt
-            mkdir -p "$MNT"
-            umount /vendor 2>/dev/null || true
-            if mount -t ext4 -o rw "$DEV" "$MNT" 2>/tmp/mnt_err.txt; then
-              NEED_UMOUNT=1
-            else
-              ui_print "WARN: gagal mount $DEV rw: $(cat /tmp/mnt_err.txt)"
-            fi
-          fi
-          if [ -d "$MNT/lib/modules" ]; then
-            for ko in /tmp/anykernel/vendor_modules/*.ko; do
-              [ -f "$ko" ] || continue
-              name=$(basename "$ko")
-              cp -f "$ko" "$MNT/lib/modules/$name"
-              chown 0:0 "$MNT/lib/modules/$name"
-              chmod 0644 "$MNT/lib/modules/$name"
-              chcon u:object_r:vendor_file:s0 "$MNT/lib/modules/$name" 2>/dev/null || true
-              ui_print "  installed $name"
-            done
-            sync
-            [ "$NEED_UMOUNT" = "1" ] && umount "$MNT"
-          fi
-          ui_print "Done!";
+          ui_print "Done! (/vendor untouched)";
           exit 0;
           EOF
 
