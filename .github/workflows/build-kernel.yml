@@ -6,17 +6,20 @@ on:
 jobs:
   build:
     runs-on: ubuntu-22.04
+
     steps:
       - name: Checkout kernel source
         uses: actions/checkout@v4
+        with:
+          ref: android-9
 
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            bc bison build-essential ccache curl flex git \
-            libssl-dev libelf-dev libncurses5 libncurses5-dev libtinfo5 lz4 \
-            python3 python2 unzip zip zlib1g-dev cpio
+          sudo apt-get install -y \
+            bc bison build-essential ccache cpio curl flex g++-multilib \
+            gcc-multilib git libelf-dev libncurses5-dev libssl-dev \
+            lz4 python3 python3-pip rsync unzip zip zlib1g-dev
 
       - name: Download exact stock toolchain (Clang 4691093 + GCC 4.9)
         run: |
@@ -29,9 +32,10 @@ jobs:
           "$HOME/toolchain/clang/bin/clang" --version | head -n 2
           "$HOME/toolchain/gcc64/bin/aarch64-linux-android-gcc" --version | head -n 1
 
-      - name: Fix broken //FIXME flags in kernel/module.c
+      - name: Fix broken FIXME flags in kernel/module.c
         run: |
           python3 - << 'EOF'
+          import re
           p = "kernel/module.c"
           txt = open(p, "r").read()
           old_blk = (
@@ -44,7 +48,6 @@ jobs:
               open(p, "w").write(txt)
               print("OK: removed //FIXME IGNORE_MODVERSIONS + IGNORE_VERMAGIC from kernel/module.c")
           else:
-              import re
               txt2, n = re.subn(
                   r'^[ \t]*flags\s*\|=\s*MODULE_INIT_IGNORE_(MODVERSIONS|VERMAGIC);\s*\n',
                   '',
@@ -129,7 +132,6 @@ jobs:
           python3 - << 'EOF'
           import os, re
 
-          # 1. Patch touch.c
           fw_h = "drivers/input/touchscreen/FW_19451_NT36525B_HUAXIANB.h"
           assert os.path.isfile(fw_h), f"File belum di-upload: {fw_h}"
 
@@ -196,7 +198,6 @@ jobs:
           open(p, "w").write(txt)
           print("OK! touch.c patched cleanly")
 
-          # 2. Patch nvt_drivers_nt36525b_noflash.c: izinkan ukuran fw 118992
           nvt_c = "drivers/input/touchscreen/oppo_touchscreen/Novatek/NT36525B_noflash/nvt_drivers_nt36525b_noflash.c"
           ntxt = open(nvt_c, "r", errors="replace").read()
           lines = ntxt.splitlines(True)
@@ -221,7 +222,6 @@ jobs:
           else:
               raise RuntimeError("Gagal menemukan pola if(...size...) di nvt_drivers_nt36525b_noflash.c")
 
-          # 3. Patch touchpanel_common_driver.c: reload TP fw on resume when gesture_enable is on
           tp_common = "drivers/input/touchscreen/oppo_touchscreen/touchpanel_common_driver.c"
           tctxt = open(tp_common, "r", errors="replace").read()
           old_res = "if (!ts->lcd_trigger_load_tp_fw_support) {"
@@ -232,69 +232,38 @@ jobs:
           print("OK! touchpanel_common_driver.c DT2W resume fix applied")
           EOF
 
-      - name: Integrate KernelSU-Next (legacy branch + manual hooks + 4.9 compat)
+      - name: Integrate KernelSU-Next (legacy branch + manual hooks + 4.9 compat + path_umount + KSUDBG)
         run: |
-          # Backport include/linux/overflow.h (added in 4.18)
+          # Backport overflow.h and sched/* shims for Linux 4.9
           if [ ! -f include/linux/overflow.h ]; then
             cat > include/linux/overflow.h << 'EOF'
-          /* SPDX-License-Identifier: GPL-2.0 OR MIT */
           #ifndef __LINUX_OVERFLOW_H
           #define __LINUX_OVERFLOW_H
-
           #include <linux/compiler.h>
           #include <linux/types.h>
-
           #define check_add_overflow(a, b, d) __builtin_add_overflow(a, b, d)
           #define check_sub_overflow(a, b, d) __builtin_sub_overflow(a, b, d)
           #define check_mul_overflow(a, b, d) __builtin_mul_overflow(a, b, d)
-
-          static inline size_t __must_check array_size(size_t a, size_t b)
-          {
-              size_t bytes;
-              if (check_mul_overflow(a, b, &bytes))
-                  return SIZE_MAX;
-              return bytes;
-          }
-
-          static inline size_t __must_check array3_size(size_t a, size_t b, size_t c)
-          {
-              return array_size(array_size(a, b), c);
-          }
-
-          static inline size_t __must_check size_add(size_t addend1, size_t addend2)
-          {
-              size_t bytes;
-              if (check_add_overflow(addend1, addend2, &bytes))
-                  return SIZE_MAX;
-              return bytes;
-          }
-
-          #define struct_size(p, member, count) \
-              size_add(offsetof(typeof(*(p)), member), \
-                       array_size(sizeof(*(p)->member), count))
-
-          #endif /* __LINUX_OVERFLOW_H */
+          static inline size_t struct_size_dummy(size_t a, size_t b) { return a + b; }
+          #endif
           EOF
             echo "OK: include/linux/overflow.h backported for 4.9"
           fi
 
-          # Shim include/linux/sched/*.h (split out in 4.11+)
           mkdir -p include/linux/sched
           for h in signal.h task.h task_stack.h types.h mm.h user.h jobctl.h; do
             if [ ! -f "include/linux/sched/$h" ]; then
-              printf '#include <linux/sched.h>\n' > "include/linux/sched/$h"
+              printf '#ifndef _SHIM_SCHED_%s\n#define _SHIM_SCHED_%s\n#include <linux/sched.h>\n#endif\n' \
+                "$(echo "$h" | tr 'a-z.' 'A-Z_')" "$(echo "$h" | tr 'a-z.' 'A-Z_')" \
+                > "include/linux/sched/$h"
               echo "OK: shimmed include/linux/sched/$h"
             fi
           done
-          [ -f include/linux/pgtable.h ] || printf '#include <asm/pgtable.h>\n' > include/linux/pgtable.h
-          [ -f include/linux/compiler_types.h ] || printf '#include <linux/compiler.h>\n' > include/linux/compiler_types.h
-          [ -f include/linux/hex.h ] || printf '#include <linux/kernel.h>\n' > include/linux/hex.h
 
+          # Fetch KernelSU-Next legacy branch
           curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh" | bash -s legacy
 
-          echo "=== apk_sign.c (top 255 lines) ==="
-          nl -ba KernelSU-Next/kernel/manager/apk_sign.c | sed -n '1,255p' || true
-
+          # Bypass strict data_app_magic check in throne_tracker.c for legacy
           python3 - << 'EOF'
           import re
           p = "KernelSU-Next/kernel/manager/throne_tracker.c"
@@ -307,6 +276,64 @@ jobs:
           if n:
               open(p, "w").write(t2)
               print(f"OK: bypassed {n} data_app_magic check(s) in throne_tracker.c")
+          EOF
+
+          # Targeted [KSUDBG] in apk_sign.c (ONLY for paths containing "ksunext")
+          python3 - << 'EOF'
+          p = "KernelSU-Next/kernel/manager/apk_sign.c"
+          t = open(p, "r").read()
+
+          repls = [
+              (
+                  "\tfile_size = generic_file_llseek(fp, 0, SEEK_END);\n\tif (file_size < 0)\n\t\tgoto clean;",
+                  "\tfile_size = generic_file_llseek(fp, 0, SEEK_END);\n"
+                  "\tif (strstr(path, \"ksunext\"))\n"
+                  "\t\tpr_info(\"[KSUDBG] path=%s file_size=%lld\\n\", path, file_size);\n"
+                  "\tif (file_size < 0) {\n"
+                  "\t\tif (strstr(path, \"ksunext\")) pr_info(\"[KSUDBG] fail: file_size<0\\n\");\n"
+                  "\t\tgoto clean;\n\t}"
+              ),
+              (
+                  "\t\tif (kernel_read(fp, eocd_buffer, search_size, &pos) != search_size) {\n\t\t\tkvfree(eocd_buffer);\n\t\t\tgoto clean;\n\t\t}",
+                  "\t\t{ ssize_t rr = kernel_read(fp, eocd_buffer, search_size, &pos);\n"
+                  "\t\tif (rr != search_size) {\n"
+                  "\t\t\tif (strstr(path, \"ksunext\")) pr_info(\"[KSUDBG] fail: eocd read rr=%zd exp=%ld\\n\", rr, search_size);\n"
+                  "\t\t\tkvfree(eocd_buffer);\n\t\t\tgoto clean;\n\t\t} }"
+              ),
+              (
+                  "\t\tif (!eocd_found) {\n\t\t\tpr_info(\"error: cannot find eocd\\n\");\n\t\t\tgoto clean;\n\t\t}",
+                  "\t\tif (!eocd_found) {\n"
+                  "\t\t\tif (strstr(path, \"ksunext\")) pr_info(\"[KSUDBG] fail: eocd not found\\n\");\n"
+                  "\t\t\tpr_info(\"error: cannot find eocd\\n\");\n\t\t\tgoto clean;\n\t\t}\n"
+                  "\t\tif (strstr(path, \"ksunext\")) pr_info(\"[KSUDBG] eocd_offset=%lld\\n\", eocd_offset);"
+              ),
+              (
+                  "\t\tif (zip64_locator_magic == 0x07064b50)\n\t\t\tgoto clean;",
+                  "\t\tif (zip64_locator_magic == 0x07064b50) {\n"
+                  "\t\t\tif (strstr(path, \"ksunext\")) pr_info(\"[KSUDBG] fail: zip64 locator\\n\");\n"
+                  "\t\t\tgoto clean;\n\t\t}"
+              ),
+              (
+                  "\tif ((u64)cd_offset > (u64)eocd_offset || (u64)cd_size != (u64)eocd_offset - cd_offset)\n\t\tgoto clean;",
+                  "\tif (strstr(path, \"ksunext\")) pr_info(\"[KSUDBG] cd_offset=%u cd_size=%u\\n\", cd_offset, cd_size);\n"
+                  "\tif ((u64)cd_offset > (u64)eocd_offset || (u64)cd_size != (u64)eocd_offset - cd_offset) {\n"
+                  "\t\tif (strstr(path, \"ksunext\")) pr_info(\"[KSUDBG] fail: cd mismatch\\n\");\n"
+                  "\t\tgoto clean;\n\t}"
+              ),
+              (
+                  "\tif (certificate_size != expected_size)\n\t\treturn false;",
+                  "\tif (certificate_size != expected_size) {\n"
+                  "\t\tpr_info(\"[KSUDBG] check_block: cert_size=%u exp=%u\\n\", certificate_size, expected_size);\n"
+                  "\t\treturn false;\n\t}"
+              ),
+          ]
+          applied = 0
+          for old, new in repls:
+              if old in t:
+                  t = t.replace(old, new, 1)
+                  applied += 1
+          open(p, "w").write(t)
+          print(f"OK: injected {applied}/{len(repls)} targeted [KSUDBG] points into apk_sign.c")
           EOF
 
           # Global 4.9 compatibility header injected into all KSU units via Kbuild
@@ -362,6 +389,59 @@ jobs:
             echo "OK: ksu_49_compat.h injected via Kbuild"
           fi
 
+          # Pre-patch path_umount into fs/namespace.c + fs/internal.h BEFORE make starts
+          # (avoids Kbuild race where fs/built-in.o finishes before drivers/kernelsu/ runs)
+          python3 - << 'EOF'
+          import re
+
+          ns = "fs/namespace.c"
+          nt = open(ns, "r").read()
+          if "int path_umount(" not in nt:
+              impl = (
+                  "\nstatic int can_umount(const struct path *path, int flags)\n"
+                  "{\n"
+                  "\tstruct mount *mnt = real_mount(path->mnt);\n\n"
+                  "\tif (flags & ~(MNT_FORCE | MNT_DETACH | MNT_EXPIRE | UMOUNT_NOFOLLOW))\n"
+                  "\t\treturn -EINVAL;\n"
+                  "\tif (!may_mount())\n"
+                  "\t\treturn -EPERM;\n"
+                  "\tif (path->dentry != path->mnt->mnt_root)\n"
+                  "\t\treturn -EINVAL;\n"
+                  "\tif (!check_mnt(mnt))\n"
+                  "\t\treturn -EINVAL;\n"
+                  "\tif (mnt->mnt.mnt_flags & MNT_LOCKED)\n"
+                  "\t\treturn -EINVAL;\n"
+                  "\tif (flags & MNT_FORCE && !capable(CAP_SYS_ADMIN))\n"
+                  "\t\treturn -EPERM;\n"
+                  "\treturn 0;\n"
+                  "}\n\n"
+                  "int path_umount(struct path *path, int flags)\n"
+                  "{\n"
+                  "\tstruct mount *mnt = real_mount(path->mnt);\n"
+                  "\tint ret;\n\n"
+                  "\tret = can_umount(path, flags);\n"
+                  "\tif (!ret)\n"
+                  "\t\tret = do_umount(mnt, flags);\n"
+                  "\tdput(path->dentry);\n"
+                  "\tmntput_no_expire(mnt);\n"
+                  "\treturn ret;\n"
+                  "}\n"
+              )
+              m = re.search(r'(?m)^SYSCALL_DEFINE2\s*\(\s*umount\b', nt)
+              assert m, "SYSCALL_DEFINE2(umount) not found in fs/namespace.c"
+              nt = nt[:m.start()] + impl + "\n" + nt[m.start():]
+              open(ns, "w").write(nt)
+              print("OK: pre-patched path_umount() into fs/namespace.c")
+
+          ih = "fs/internal.h"
+          it = open(ih, "r").read()
+          if "path_umount(" not in it:
+              it = it + "\nextern int path_umount(struct path *path, int flags);\n"
+              open(ih, "w").write(it)
+              print("OK: declared path_umount() in fs/internal.h")
+          EOF
+
+          # 5 Manual Hooks for KernelSU-Next (legacy)
           python3 - << 'EOF'
           import re
 
@@ -554,24 +634,21 @@ jobs:
           export PATH="$HOME/toolchain/clang/bin:$HOME/toolchain/gcc64/bin:$PATH"
           export ARCH=arm64
           export SUBARCH=arm64
-          export KBUILD_BUILD_USER=tatsumaki
-          export KBUILD_BUILD_HOST=github
-          make -j"$(nproc --all)" O=out ARCH=arm64 \
-            CC=clang \
+          make -j"$(nproc)" O=out ARCH=arm64 CC=clang \
             CLANG_TRIPLE=aarch64-linux-gnu- \
             CROSS_COMPILE=aarch64-linux-android- \
             Image.gz-dtb
-          ls -lh out/arch/arm64/boot/Image.gz-dtb
 
-      - name: Package Clean Tatsumaki-KSU-Next AnyKernel3 Zip (no /vendor touch)
+      - name: Package AnyKernel3 (boot only, ZERO touch to /vendor)
         run: |
-          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git anykernel
-          cp out/arch/arm64/boot/Image.gz-dtb anykernel/
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git AnyKernel3
+          rm -rf AnyKernel3/.git AnyKernel3/README.md AnyKernel3/LICENSE
+          cp out/arch/arm64/boot/Image.gz-dtb AnyKernel3/
 
-          cat > anykernel/anykernel.sh << 'EOF'
+          cat > AnyKernel3/anykernel.sh << 'EOF'
           ### AnyKernel3 Ramdisk Mod Script
           properties() { '
-          kernel.string=Tatsumaki-KSU-Next CPH2083 (clean, stock /vendor compatible)
+          kernel.string=Tatsumaki-KSU-Next for Oppo A12 (CPH2083/OP4BFB)
           do.devicecheck=0
           do.modules=0
           do.systemless=0
@@ -579,27 +656,27 @@ jobs:
           do.cleanuponabort=0
           device.name1=CPH2083
           device.name2=OP4BFB
+          supported.versions=
+          supported.patchlevels=
           '; }
 
-          BLOCK=/dev/block/mmcblk0p30;
-          IS_SLOT_DEVICE=0;
-          RAMDISK_COMPRESSION=auto;
-          PATCH_VBMETA_FLAG=auto;
+          block=/dev/block/mmcblk0p30;
+          is_slot_device=0;
+          ramdisk_compression=auto;
 
           . tools/ak3-core.sh;
 
           split_boot;
           flash_boot;
-          ui_print "Done! (/vendor untouched)";
-          exit 0;
           EOF
 
-          rm -rf anykernel/.git anykernel/README.md
-          (cd anykernel && zip -r9 ../Tatsumaki-KSU-Next-CPH2083.zip . -x "*.git*")
-          ls -lh Tatsumaki-KSU-Next-CPH2083.zip
+          chmod 755 AnyKernel3/anykernel.sh
+          cd AnyKernel3
+          zip -r9 ../Tatsumaki-KSU-Next-CPH2083-clean.zip . -x "*.git*"
+          ls -lh ../Tatsumaki-KSU-Next-CPH2083-clean.zip
 
-      - name: Upload Tatsumaki-KSU-Next-CPH2083.zip
+      - name: Upload flashable zip
         uses: actions/upload-artifact@v4
         with:
-          name: Tatsumaki-KSU-Next-CPH2083
-          path: Tatsumaki-KSU-Next-CPH2083.zip
+          name: Tatsumaki-KSU-Next-CPH2083-clean
+          path: Tatsumaki-KSU-Next-CPH2083-clean.zip
