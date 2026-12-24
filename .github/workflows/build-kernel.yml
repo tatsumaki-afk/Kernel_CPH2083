@@ -230,7 +230,6 @@ jobs:
               assert m, "do_execve not found in fs/exec.c"
               t = t[:m.start()] + decl + t[m.start():]
 
-              # hook do_execve
               pat_exec = r'(int\s+do_execve\s*\([^)]*\)\s*\{.*?return\s+do_execveat_common\s*\()'
               m1 = re.search(pat_exec, t, flags=re.S)
               assert m1, "do_execve return not found"
@@ -241,7 +240,6 @@ jobs:
               )
               t = t[:m1.end() - len("return do_execveat_common(")] + hook1 + t[m1.end() - len("return do_execveat_common("):]
 
-              # hook compat_do_execve (32-bit ksud / 32-on-64)
               pat_cexec = r'(static\s+int\s+compat_do_execve\s*\([^)]*\)\s*\{.*?return\s+do_execveat_common\s*\()'
               m2 = re.search(pat_cexec, t, flags=re.S)
               assert m2, "compat_do_execve return not found"
@@ -378,55 +376,35 @@ jobs:
       - name: Add temporary [MODDBG] logging for silent -ENOEXEC in kernel/module.c
         run: |
           python3 - << 'EOF'
+          import re
+
           p = "kernel/module.c"
           txt = open(p, "r").read()
 
-          old_force = (
-              "#else\n"
-              "\treturn -ENOEXEC;\n"
-              "#endif\n"
+          # 1. try_to_force_load
+          txt, n1 = re.subn(
+              r'(#else\s*\n)(\s*)(return\s+-ENOEXEC;)',
+              r'\1\2pr_err("[MODDBG] try_to_force_load(%s, %s)\\n", mod ? mod->name : "null", reason ? reason : "null");\n\2\3',
+              txt,
+              count=1
           )
-          new_force = (
-              "#else\n"
-              "\tpr_err(\"[MODDBG] try_to_force_load(%s, %s)\\n\", mod ? mod->name : \"null\", reason ? reason : \"null\");\n"
-              "\treturn -ENOEXEC;\n"
-              "#endif\n"
-          )
-          assert txt.count(old_force) == 1, f"old_force count={txt.count(old_force)}"
-          txt = txt.replace(old_force, new_force, 1)
+          assert n1 == 1, f"try_to_force_load match count={n1}"
 
-          old_hdr = (
-              "static int elf_header_check(struct load_info *info)\n"
-              "{\n"
-              "\tif (info->len < sizeof(*(info->hdr)))\n"
-              "\t\treturn -ENOEXEC;\n"
-          )
-          new_hdr = (
-              "static int elf_header_check(struct load_info *info)\n"
-              "{\n"
-              "\tif (info->len < sizeof(*(info->hdr))) {\n"
-              "\t\tpr_err(\"[MODDBG] elf len too small: %lu\\n\", info->len);\n"
-              "\t\treturn -ENOEXEC;\n"
-              "\t}\n"
-          )
-          assert old_hdr in txt, "old_hdr not found"
-          txt = txt.replace(old_hdr, new_hdr, 1)
-
-          old_hdr2 = (
-              "\t\t|| info->hdr->e_shentsize != sizeof(Elf_Shdr))\n"
-              "\t\treturn -ENOEXEC;\n"
-          )
-          new_hdr2 = (
-              "\t\t|| info->hdr->e_shentsize != sizeof(Elf_Shdr)) {\n"
-              "\t\tpr_err(\"[MODDBG] elf hdr mismatch: type=%u mach=%u shent=%u\\n\", info->hdr->e_type, info->hdr->e_machine, info->hdr->e_shentsize);\n"
-              "\t\treturn -ENOEXEC;\n"
-              "\t}\n"
-          )
-          assert old_hdr2 in txt, "old_hdr2 not found"
-          txt = txt.replace(old_hdr2, new_hdr2, 1)
+          # 2. elf_header_check (best effort, tidak gagalkan build jika format beda)
+          m = re.search(r'static int elf_header_check\(struct load_info \*info\)\s*\{.*?\n\}', txt, flags=re.S)
+          if m:
+              blk = m.group(0)
+              blk2 = re.sub(
+                  r'(\s*)(return\s+-ENOEXEC;)',
+                  r'\1{ pr_err("[MODDBG] elf_header_check fail: len=%lu type=%u mach=%u shent=%u shoff=%llu shnum=%u\\n", info->len, info->hdr->e_type, info->hdr->e_machine, info->hdr->e_shentsize, (unsigned long long)info->hdr->e_shoff, info->hdr->e_shnum); \2 }',
+                  blk
+              )
+              txt = txt[:m.start()] + blk2 + txt[m.end():]
+              print("OK! kernel/module.c [MODDBG] added to try_to_force_load + elf_header_check")
+          else:
+              print("WARN: elf_header_check block not matched, try_to_force_load patched")
 
           open(p, "w").write(txt)
-          print("OK! kernel/module.c [MODDBG] added")
           EOF
 
       - name: Configure Tatsumaki-KSU-Next (no modversions)
