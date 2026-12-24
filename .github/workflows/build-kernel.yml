@@ -1,78 +1,330 @@
-name: Inspect DT2W Resume
+name: Build Custom Kernel CPH2083 v7 (3 Profiles + DT2W Fix)
 
 on:
   workflow_dispatch:
 
 jobs:
-  inspect:
+  build:
     runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [balanced, performance, battery]
+
     steps:
       - name: Checkout kernel source
         uses: actions/checkout@v4
         with:
           ref: android-9
 
-      - name: Dump LCM suspend/resume & TP resume logic
+      - name: Install build dependencies
         run: |
-          python3 - << 'EOF' > dt2w_inspect.txt
-          import glob, os
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential ccache cpio curl flex git \
+            libelf-dev libncurses5 libncurses5-dev libssl-dev libtinfo5 \
+            lzop python3 rsync zip zlib1g-dev
 
-          def dump_file(path, keywords=None, ctx=18, max_lines=350):
-              print(f"\n==================== {path} ====================")
-              if not os.path.isfile(path):
-                  print("MISSING")
-                  return
-              lines = open(path, "r", errors="replace").readlines()
-              print(f"(total lines: {len(lines)})")
-              if not keywords:
-                  for i, ln in enumerate(lines[:max_lines], 1):
-                      print(f"{i:4d}: {ln}", end="")
-                  return
-              shown = set()
-              for i, ln in enumerate(lines):
-                  if any(k in ln for k in keywords):
-                      for j in range(max(0, i - 4), min(len(lines), i + ctx)):
-                          shown.add(j)
-              prev = -2
-              for j in sorted(shown):
-                  if j > prev + 1:
-                      print("  ...")
-                  print(f"{j+1:4d}: {lines[j]}", end="")
-                  prev = j
+      - name: Download exact stock toolchain (Clang 4691093 + GCC 4.9)
+        run: |
+          mkdir -p "$HOME/toolchains/clang-4691093"
+          curl -sSL "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/android-9.0.0_r48/clang-4691093.tar.gz" \
+            | tar -xz -C "$HOME/toolchains/clang-4691093"
+          git clone --depth=1 -b android-9.0.0_r48 \
+            https://android.googlesource.com/platform/prebuilts/gcc/linux-x86/aarch64/aarch64-linux-android-4.9 \
+            "$HOME/toolchains/aarch64-linux-android-4.9"
+          "$HOME/toolchains/clang-4691093/bin/clang" --version
+          "$HOME/toolchains/aarch64-linux-android-4.9/bin/aarch64-linux-android-gcc" --version
 
-          # 1. LCM huaxian
-          for p in sorted(glob.glob("drivers/misc/mediatek/lcm/nt36525b_huaxian_hdp_dsi_vdo/*.c")):
-              dump_file(p, keywords=[
-                  "lcm_suspend", "lcm_resume", "lcm_init",
-                  "gesture", "SET_RESET_PIN", "reset_pin",
-                  "lcd_power", "tp_gesture", "double_tap", "bias"
-              ], ctx=22)
+      - name: Patch missing nt36525b_huaxianB LCM and filter CONFIG_CUSTOM_KERNEL_LCM
+        run: |
+          python3 - << 'EOF'
+          import os, re, shutil, glob
 
-          # 2. touchpanel_common_driver.c
-          tp_common = "drivers/input/touchscreen/oppo_touchscreen/touchpanel_common_driver.c"
-          dump_file(tp_common, keywords=[
-              "tp_suspend(", "tp_resume(", "speedup_resume(",
-              "skip_reset_in_resume", "gesture_enable",
-              "fw_update_in_resume", "tp_resume_work"
-          ], ctx=20)
+          lcm_dir = "drivers/misc/mediatek/lcm"
+          target = "nt36525b_huaxianB_hdp_dsi_vdo"
+          target_path = os.path.join(lcm_dir, target)
+          fallback_src = os.path.join(lcm_dir, "nt36525b_huaxian_hdp_dsi_vdo")
 
-          # 3. nvt_drivers_nt36525b_noflash.c
-          nvt_c = "drivers/input/touchscreen/oppo_touchscreen/Novatek/NT36525B_noflash/nvt_drivers_nt36525b_noflash.c"
-          dump_file(nvt_c, keywords=[
-              "nvt_enable_black_gesture(", "nvt_resume(", "nvt_suspend(",
-              "nvt_reset(", "nvt_fw_update_sub(", "nvt_bootloader_reset_noflash(",
-              "skip_reset_in_resume", "esd_handle", "reset_for_gesture"
-          ], ctx=20)
+          if not os.path.isdir(target_path):
+              case_match = None
+              for d in os.listdir(lcm_dir):
+                  if d.lower() == target.lower() and os.path.isdir(os.path.join(lcm_dir, d)):
+                      case_match = os.path.join(lcm_dir, d)
+                      break
+              if case_match:
+                  shutil.copytree(case_match, target_path)
+                  for f in glob.glob(os.path.join(target_path, "*")):
+                      if os.path.isfile(f):
+                          txt = open(f, "r", errors="replace").read()
+                          txt = txt.replace(os.path.basename(case_match), target)
+                          open(f, "w").write(txt)
+              elif os.path.isdir(fallback_src):
+                  shutil.copytree(fallback_src, target_path)
+                  for fn in os.listdir(target_path):
+                      old_f = os.path.join(target_path, fn)
+                      if not os.path.isfile(old_f):
+                          continue
+                      txt = open(old_f, "r", errors="replace").read()
+                      txt = txt.replace("nt36525b_huaxian_hdp_dsi_vdo", target)
+                      new_fn = fn.replace("nt36525b_huaxian_hdp_dsi_vdo", target)
+                      new_f = os.path.join(target_path, new_fn)
+                      open(new_f, "w").write(txt)
+                      if new_f != old_f:
+                          os.remove(old_f)
 
-          # 4. Also check other nt36525b LCM drivers for comparison
-          print("\n==================== OTHER NT36525B LCM FILES ====================")
-          for d in sorted(glob.glob("drivers/misc/mediatek/lcm/*nt36525*")):
-              print(" ", d)
+                  for lst in [
+                      os.path.join(lcm_dir, "mt65xx_lcm_list.c"),
+                      os.path.join(lcm_dir, "mt65xx_lcm_list.h"),
+                      os.path.join(lcm_dir, "inc/lcm_drv.h"),
+                  ]:
+                      if not os.path.isfile(lst):
+                          continue
+                      txt = open(lst, "r", errors="replace").read()
+                      if target in txt:
+                          continue
+                      if "nt36525b_huaxian_hdp_dsi_vdo" in txt:
+                          new_lines = []
+                          for line in txt.splitlines(True):
+                              new_lines.append(line)
+                              if "nt36525b_huaxian_hdp_dsi_vdo" in line:
+                                  new_lines.append(line.replace("nt36525b_huaxian_hdp_dsi_vdo", target))
+                          open(lst, "w").write("".join(new_lines))
+
+          defcfg = "arch/arm64/configs/stock_19451_defconfig"
+          txt = open(defcfg, "r").read()
+          def filt(m):
+              panels = m.group(1).split()
+              kept = [p for p in panels if os.path.isfile(os.path.join(lcm_dir, p, "Makefile"))]
+              dropped = [p for p in panels if p not in kept]
+              print("LCM kept   :", " ".join(kept))
+              print("LCM dropped:", " ".join(dropped))
+              return f'CONFIG_CUSTOM_KERNEL_LCM="{" ".join(kept)}"'
+          txt2 = re.sub(r'CONFIG_CUSTOM_KERNEL_LCM="([^"]*)"', filt, txt)
+          open(defcfg, "w").write(txt2)
           EOF
-          ls -lh dt2w_inspect.txt
 
-      - name: Upload dt2w_inspect.txt
+      - name: Patch touch.c, nvt fw size (118992), and DT2W resume fix
+        run: |
+          python3 - << 'EOF'
+          import os, re
+
+          # 1. Patch touch.c
+          fw_h = "drivers/input/touchscreen/FW_19451_NT36525B_HUAXIANB.h"
+          assert os.path.isfile(fw_h), f"File belum di-upload: {fw_h}"
+
+          p = "drivers/input/touchscreen/touch.c"
+          txt = open(p, "r").read()
+
+          old_inc = '#include "touch.h"\n'
+          new_inc = '#include "touch.h"\n#include "FW_19451_NT36525B_HUAXIANB.h"\n'
+          assert old_inc in txt, "old_inc tidak ditemukan"
+          txt = txt.replace(old_inc, new_inc, 1)
+
+          old_enum = "    nt36525b_hlt,\n"
+          new_enum = "    nt36525b_hlt,\n    nt36525b_huaxian,\n    nt36525b_huaxianb,\n"
+          assert old_enum in txt, "old_enum tidak ditemukan"
+          txt = txt.replace(old_enum, new_enum, 1)
+
+          old_match = '    if (strstr(saved_command_line, "nt36525b_hdp_dsi_vdo_hlt_al2350")) {\n'
+          new_match = (
+              '    if (strstr(saved_command_line, "nt36525b_huaxianB_hdp_dsi_vdo")) {\n'
+              '        g_tp_dev_vendor = TP_HLT;\n'
+              '        tp_used_index = nt36525b_huaxianb;\n'
+              '        return NT36525B;\n'
+              '    }\n\n'
+              '    if (strstr(saved_command_line, "nt36525b_huaxian_hdp_dsi_vdo")) {\n'
+              '        g_tp_dev_vendor = TP_HLT;\n'
+              '        tp_used_index = nt36525b_huaxian;\n'
+              '        return NT36525B;\n'
+              '    }\n\n'
+              + old_match
+          )
+          assert old_match in txt, "old_match tidak ditemukan"
+          txt = txt.replace(old_match, new_match, 1)
+
+          old_vendor = '    vendor = GET_TP_DEV_NAME(panel_data->tp_type);\n'
+          new_vendor = (
+              '    vendor = GET_TP_DEV_NAME(panel_data->tp_type);\n'
+              '    if (tp_used_index == nt36525b_huaxianb) {\n'
+              '        vendor = "HUAXIANB";\n'
+              '        if (!panel_data->chip_name)\n'
+              '            panel_data->chip_name = "NF_NT36525B";\n'
+              '    } else if (tp_used_index == nt36525b_huaxian) {\n'
+              '        vendor = "HUAXIAN";\n'
+              '        if (!panel_data->chip_name)\n'
+              '            panel_data->chip_name = "NF_NT36525B";\n'
+              '    }\n'
+          )
+          assert old_vendor in txt, "old_vendor tidak ditemukan"
+          txt = txt.replace(old_vendor, new_vendor, 1)
+
+          old_fw = '    }else {\n        panel_data->firmware_headfile.firmware_data = NULL;\n'
+          new_fw = (
+              '    } else if (tp_used_index == nt36525b_huaxianb) {\n'
+              '        memcpy(panel_data->manufacture_info.version, "FA206BH", 7);\n'
+              '        panel_data->firmware_headfile.firmware_data = FW_19451_NT36525B_HUAXIANB;\n'
+              '        panel_data->firmware_headfile.firmware_size = sizeof(FW_19451_NT36525B_HUAXIANB);\n'
+              '    } else if (tp_used_index == nt36525b_huaxian) {\n'
+              '        memcpy(panel_data->manufacture_info.version, "FA206HX", 7);\n'
+              '        panel_data->firmware_headfile.firmware_data = FW_19451_NT36525B_HUAXIANB;\n'
+              '        panel_data->firmware_headfile.firmware_size = sizeof(FW_19451_NT36525B_HUAXIANB);\n'
+              + old_fw
+          )
+          assert old_fw in txt, "old_fw tidak ditemukan"
+          txt = txt.replace(old_fw, new_fw, 1)
+          open(p, "w").write(txt)
+          print("OK! touch.c patched cleanly")
+
+          # 2. Patch nvt_drivers_nt36525b_noflash.c: izinkan ukuran fw 118992
+          nvt_c = "drivers/input/touchscreen/oppo_touchscreen/Novatek/NT36525B_noflash/nvt_drivers_nt36525b_noflash.c"
+          ntxt = open(nvt_c, "r", errors="replace").read()
+          lines = ntxt.splitlines(True)
+          patched_nvt = False
+          for i, ln in enumerate(lines):
+              if "fw file size not match" in ln:
+                  for j in range(i - 1, max(-1, i - 6), -1):
+                      if re.search(r'\bif\s*\(.*size.*\)', lines[j]):
+                          old_cond = lines[j]
+                          lines[j] = re.sub(
+                              r'if\s*\((.*)\)',
+                              r'if ((\1) && 0) /* allow 118992 stock HUAXIANB fw */',
+                              lines[j],
+                              count=1
+                          )
+                          print(f"PATCHED nvt line {j+1}:\n  OLD: {old_cond.rstrip()}\n  NEW: {lines[j].rstrip()}")
+                          patched_nvt = True
+                          break
+          if patched_nvt:
+              open(nvt_c, "w").write("".join(lines))
+              print("OK! nvt_drivers_nt36525b_noflash.c size check bypassed")
+          else:
+              raise RuntimeError("Gagal menemukan pola if(...size...) di nvt_drivers_nt36525b_noflash.c")
+
+          # 3. Patch touchpanel_common_driver.c: reload TP fw on resume when gesture_enable is on
+          tp_common = "drivers/input/touchscreen/oppo_touchscreen/touchpanel_common_driver.c"
+          tctxt = open(tp_common, "r", errors="replace").read()
+          old_res = "if (!ts->lcd_trigger_load_tp_fw_support) {"
+          new_res = "if (!ts->lcd_trigger_load_tp_fw_support || ts->gesture_enable) { /* DT2W resume fix */"
+          assert tctxt.count(old_res) == 1, f"Jumlah match old_res tidak 1: {tctxt.count(old_res)}"
+          tctxt = tctxt.replace(old_res, new_res, 1)
+          open(tp_common, "w").write(tctxt)
+          print("OK! touchpanel_common_driver.c DT2W resume fix applied")
+          EOF
+
+      - name: Integrate WireGuard (wireguard-linux-compat)
+        run: |
+          git clone --depth=1 https://github.com/WireGuard/wireguard-linux-compat.git "$HOME/wireguard-linux-compat"
+          "$HOME/wireguard-linux-compat/kernel-tree-scripts/jury-rig.sh" .
+          test -e net/wireguard/Makefile
+          echo "OK! WireGuard integrated into net/wireguard"
+
+      - name: Configure profile (${{ matrix.profile }})
+        run: |
+          export PATH="$HOME/toolchains/clang-4691093/bin:$HOME/toolchains/aarch64-linux-android-4.9/bin:$PATH"
+          export ARCH=arm64
+          export SUBARCH=arm64
+
+          mkdir -p out
+          make O=out stock_19451_defconfig
+
+          SC="scripts/config --file out/.config"
+          PROFILE="${{ matrix.profile }}"
+
+          # 1. Disable heavy debug bloat (keep DEBUG_FS for Android/MTK/APatch)
+          for sym in SLUB_DEBUG_ON PAGE_OWNER DEBUG_PREEMPT DEBUG_INFO \
+                     SCHED_DEBUG LOCK_STAT DEBUG_LIST DEBUG_MUTEXES \
+                     DEBUG_SPINLOCK DETECT_HUNG_TASK WIREGUARD_DEBUG; do
+            $SC -d "$sym"
+          done
+
+          # 2. Networking: TCP BBR + Westwood + Cubic + FQ/FQ_CODEL
+          $SC -e TCP_CONG_ADVANCED
+          $SC -e TCP_CONG_BBR
+          $SC -e TCP_CONG_WESTWOOD
+          $SC -e TCP_CONG_CUBIC
+          $SC -e NET_SCH_FQ
+          $SC -e NET_SCH_FQ_CODEL
+          $SC -e DEFAULT_BBR
+          $SC -d DEFAULT_CUBIC
+          $SC --set-str DEFAULT_TCP_CONG "bbr"
+
+          # 3. WireGuard built-in
+          $SC -e NET_UDP_TUNNEL
+          $SC -e WIREGUARD
+
+          # 4. ZRAM + LZ4
+          $SC -e ZRAM
+          $SC -e ZSMALLOC
+          $SC -e CRYPTO_LZ4
+          $SC -e LZ4_COMPRESS
+          $SC -e LZ4_DECOMPRESS
+
+          # 5. All CPU governors available (switchable via kernel manager)
+          for gov in CPU_FREQ_GOV_SCHEDUTIL CPU_FREQ_GOV_INTERACTIVE \
+                     CPU_FREQ_GOV_ONDEMAND CPU_FREQ_GOV_CONSERVATIVE \
+                     CPU_FREQ_GOV_POWERSAVE CPU_FREQ_GOV_PERFORMANCE; do
+            $SC -e "$gov"
+          done
+          $SC -e CPU_FREQ_DEFAULT_GOV_SCHEDUTIL
+
+          # 6. Enable common I/O schedulers
+          $SC -e IOSCHED_NOOP
+          $SC -e IOSCHED_DEADLINE
+          $SC -e IOSCHED_CFQ
+
+          # 7. Profile-specific tuning
+          if [ "$PROFILE" = "balanced" ]; then
+            $SC --set-str LOCALVERSION "-Sakura-Harian"
+            $SC -e HZ_250
+            $SC -d HZ_100 -d HZ_300
+            $SC -e WQ_POWER_EFFICIENT_DEFAULT
+            $SC -e DEFAULT_CFQ
+            $SC -d DEFAULT_DEADLINE -d DEFAULT_NOOP
+            $SC --set-str DEFAULT_IOSCHED "cfq"
+          elif [ "$PROFILE" = "performance" ]; then
+            $SC --set-str LOCALVERSION "-Sakura-Performa"
+            $SC -e HZ_300
+            $SC -d HZ_100 -d HZ_250
+            $SC -d WQ_POWER_EFFICIENT_DEFAULT
+            $SC -e DEFAULT_DEADLINE
+            $SC -d DEFAULT_CFQ -d DEFAULT_NOOP
+            $SC --set-str DEFAULT_IOSCHED "deadline"
+          elif [ "$PROFILE" = "battery" ]; then
+            $SC --set-str LOCALVERSION "-Sakura-Hemat"
+            $SC -e HZ_100
+            $SC -d HZ_250 -d HZ_300
+            $SC -e NO_HZ_IDLE
+            $SC -e WQ_POWER_EFFICIENT_DEFAULT
+            $SC -e DEFAULT_NOOP
+            $SC -d DEFAULT_CFQ -d DEFAULT_DEADLINE
+            $SC --set-str DEFAULT_IOSCHED "noop"
+          fi
+
+          $SC -d LOCALVERSION_AUTO
+
+          make O=out olddefconfig
+
+          echo "=== VERIFY FINAL CONFIG ($PROFILE) ==="
+          grep -E "CONFIG_(LOCALVERSION|TCP_CONG_BBR|DEFAULT_TCP_CONG|WIREGUARD|ZRAM|CRYPTO_LZ4|HZ_100|HZ_250|HZ_300|WQ_POWER_EFFICIENT_DEFAULT|DEFAULT_IOSCHED|CPU_FREQ_DEFAULT_GOV_SCHEDUTIL|SLUB_DEBUG_ON|PAGE_OWNER|DEBUG_PREEMPT|DEBUG_INFO)=" out/.config || true
+
+      - name: Compile kernel (${{ matrix.profile }})
+        run: |
+          export PATH="$HOME/toolchains/clang-4691093/bin:$HOME/toolchains/aarch64-linux-android-4.9/bin:$PATH"
+          export ARCH=arm64
+          export SUBARCH=arm64
+          export KBUILD_BUILD_USER=tatsumaki
+          export KBUILD_BUILD_HOST=github
+
+          make -j"$(nproc --all)" O=out \
+            CC=clang \
+            CLANG_TRIPLE=aarch64-linux-gnu- \
+            CROSS_COMPILE=aarch64-linux-android-
+
+          ls -lh out/arch/arm64/boot/Image.gz-dtb
+
+      - name: Upload Image.gz-dtb artifact (${{ matrix.profile }})
         uses: actions/upload-artifact@v4
         with:
-          name: dt2w_inspect
-          path: dt2w_inspect.txt
+          name: Image.gz-dtb-CPH2083-${{ matrix.profile }}
+          path: out/arch/arm64/boot/Image.gz-dtb
