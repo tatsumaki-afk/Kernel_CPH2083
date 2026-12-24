@@ -16,10 +16,10 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y \
-            bc bison build-essential ccache cpio curl flex g++-multilib \
-            gcc-multilib git libelf-dev libncurses5-dev libssl-dev \
-            lz4 python3 python3-pip rsync unzip zip zlib1g-dev
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential ccache curl flex git \
+            libssl-dev libelf-dev libncurses5 libncurses5-dev libtinfo5 lz4 \
+            python3 python2 unzip zip zlib1g-dev cpio
 
       - name: Download exact stock toolchain (Clang 4691093 + GCC 4.9)
         run: |
@@ -234,7 +234,6 @@ jobs:
 
       - name: Integrate KernelSU-Next (legacy branch + manual hooks + 4.9 compat + path_umount + KSUDBG)
         run: |
-          # Backport overflow.h and sched/* shims for Linux 4.9
           if [ ! -f include/linux/overflow.h ]; then
             cat > include/linux/overflow.h << 'EOF'
           #ifndef __LINUX_OVERFLOW_H
@@ -260,10 +259,8 @@ jobs:
             fi
           done
 
-          # Fetch KernelSU-Next legacy branch
           curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh" | bash -s legacy
 
-          # Bypass strict data_app_magic check in throne_tracker.c for legacy
           python3 - << 'EOF'
           import re
           p = "KernelSU-Next/kernel/manager/throne_tracker.c"
@@ -278,7 +275,6 @@ jobs:
               print(f"OK: bypassed {n} data_app_magic check(s) in throne_tracker.c")
           EOF
 
-          # Targeted [KSUDBG] in apk_sign.c (ONLY for paths containing "ksunext")
           python3 - << 'EOF'
           p = "KernelSU-Next/kernel/manager/apk_sign.c"
           t = open(p, "r").read()
@@ -298,13 +294,15 @@ jobs:
                   "\t\t{ ssize_t rr = kernel_read(fp, eocd_buffer, search_size, &pos);\n"
                   "\t\tif (rr != search_size) {\n"
                   "\t\t\tif (strstr(path, \"ksunext\")) pr_info(\"[KSUDBG] fail: eocd read rr=%zd exp=%ld\\n\", rr, search_size);\n"
-                  "\t\t\tkvfree(eocd_buffer);\n\t\t\tgoto clean;\n\t\t} }"
+                  "\t\t\tkvfree(eocd_buffer);\n"
+                  "\t\t\tgoto clean;\n\t\t} }"
               ),
               (
                   "\t\tif (!eocd_found) {\n\t\t\tpr_info(\"error: cannot find eocd\\n\");\n\t\t\tgoto clean;\n\t\t}",
                   "\t\tif (!eocd_found) {\n"
                   "\t\t\tif (strstr(path, \"ksunext\")) pr_info(\"[KSUDBG] fail: eocd not found\\n\");\n"
-                  "\t\t\tpr_info(\"error: cannot find eocd\\n\");\n\t\t\tgoto clean;\n\t\t}\n"
+                  "\t\t\tpr_info(\"error: cannot find eocd\\n\");\n"
+                  "\t\t\tgoto clean;\n\t\t}\n"
                   "\t\tif (strstr(path, \"ksunext\")) pr_info(\"[KSUDBG] eocd_offset=%lld\\n\", eocd_offset);"
               ),
               (
@@ -336,7 +334,6 @@ jobs:
           print(f"OK: injected {applied}/{len(repls)} targeted [KSUDBG] points into apk_sign.c")
           EOF
 
-          # Global 4.9 compatibility header injected into all KSU units via Kbuild
           cat > KernelSU-Next/kernel/ksu_49_compat.h << 'EOF'
           /* SPDX-License-Identifier: GPL-2.0 */
           #ifndef __KSU_49_COMPAT_H
@@ -389,8 +386,6 @@ jobs:
             echo "OK: ksu_49_compat.h injected via Kbuild"
           fi
 
-          # Pre-patch path_umount into fs/namespace.c + fs/internal.h BEFORE make starts
-          # (avoids Kbuild race where fs/built-in.o finishes before drivers/kernelsu/ runs)
           python3 - << 'EOF'
           import re
 
@@ -441,7 +436,6 @@ jobs:
               print("OK: declared path_umount() in fs/internal.h")
           EOF
 
-          # 5 Manual Hooks for KernelSU-Next (legacy)
           python3 - << 'EOF'
           import re
 
