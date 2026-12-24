@@ -1,4 +1,4 @@
-name: Build Custom Kernel CPH2083 v7 (3 Profiles + DT2W Fix)
+name: Build Tatsumaki Kernel CPH2083 (AnyKernel3)
 
 on:
   workflow_dispatch:
@@ -6,10 +6,6 @@ on:
 jobs:
   build:
     runs-on: ubuntu-22.04
-    strategy:
-      fail-fast: false
-      matrix:
-        profile: [balanced, performance, battery]
 
     steps:
       - name: Checkout kernel source
@@ -219,7 +215,7 @@ jobs:
           test -e net/wireguard/Makefile
           echo "OK! WireGuard integrated into net/wireguard"
 
-      - name: Configure profile (${{ matrix.profile }})
+      - name: Configure Tatsumaki Kernel
         run: |
           export PATH="$HOME/toolchains/clang-4691093/bin:$HOME/toolchains/aarch64-linux-android-4.9/bin:$PATH"
           export ARCH=arm64
@@ -229,86 +225,80 @@ jobs:
           make O=out stock_19451_defconfig
 
           SC="scripts/config --file out/.config"
-          PROFILE="${{ matrix.profile }}"
 
-          # 1. Disable heavy debug bloat (keep DEBUG_FS for Android/MTK/APatch)
-          for sym in SLUB_DEBUG_ON PAGE_OWNER DEBUG_PREEMPT DEBUG_INFO \
-                     SCHED_DEBUG LOCK_STAT DEBUG_LIST DEBUG_MUTEXES \
-                     DEBUG_SPINLOCK DETECT_HUNG_TASK WIREGUARD_DEBUG; do
+          # 1. Branding
+          $SC --set-str LOCALVERSION "-Tatsumaki"
+          $SC -d LOCALVERSION_AUTO
+
+          # 2. Strip verified debug bloat
+          for sym in DEBUG_INFO SCHED_DEBUG DETECT_HUNG_TASK WIREGUARD_DEBUG ZSMALLOC_STAT; do
             $SC -d "$sym"
           done
 
-          # 2. Networking: TCP BBR + Westwood + Cubic + FQ/FQ_CODEL
+          # 3. Networking: TCP algorithms + Qdisc (default: bbr)
           $SC -e TCP_CONG_ADVANCED
-          $SC -e TCP_CONG_BBR
-          $SC -e TCP_CONG_WESTWOOD
-          $SC -e TCP_CONG_CUBIC
-          $SC -e NET_SCH_FQ
-          $SC -e NET_SCH_FQ_CODEL
-          $SC -e DEFAULT_BBR
-          $SC -d DEFAULT_CUBIC
+          for sym in TCP_CONG_BBR TCP_CONG_WESTWOOD TCP_CONG_VEGAS TCP_CONG_HTCP \
+                     TCP_CONG_VENO TCP_CONG_CUBIC TCP_CONG_BIC \
+                     NET_SCH_FQ NET_SCH_FQ_CODEL NET_SCH_CODEL NET_SCH_HTB NET_SCH_SFQ \
+                     DEFAULT_BBR; do
+            $SC -e "$sym"
+          done
+          $SC -d DEFAULT_BIC -d DEFAULT_CUBIC
           $SC --set-str DEFAULT_TCP_CONG "bbr"
 
-          # 3. WireGuard built-in
+          # 4. WireGuard VPN built-in
           $SC -e NET_UDP_TUNNEL
           $SC -e WIREGUARD
 
-          # 4. ZRAM + LZ4
-          $SC -e ZRAM
-          $SC -e ZSMALLOC
-          $SC -e CRYPTO_LZ4
-          $SC -e LZ4_COMPRESS
-          $SC -e LZ4_DECOMPRESS
-
-          # 5. All CPU governors available (switchable via kernel manager)
-          for gov in CPU_FREQ_GOV_SCHEDUTIL CPU_FREQ_GOV_INTERACTIVE \
-                     CPU_FREQ_GOV_ONDEMAND CPU_FREQ_GOV_CONSERVATIVE \
-                     CPU_FREQ_GOV_POWERSAVE CPU_FREQ_GOV_PERFORMANCE; do
-            $SC -e "$gov"
+          # 5. Netfilter TTL/HL & tethering/firewall
+          for sym in IP_NF_TARGET_TTL IP6_NF_TARGET_HL \
+                     NETFILTER_XT_MATCH_TTL NETFILTER_XT_MATCH_HL \
+                     NETFILTER_XT_TARGET_TCPMSS NF_CONNTRACK_MARK; do
+            $SC -e "$sym"
           done
-          $SC -e CPU_FREQ_DEFAULT_GOV_SCHEDUTIL
 
-          # 6. Enable common I/O schedulers
-          $SC -e IOSCHED_NOOP
-          $SC -e IOSCHED_DEADLINE
-          $SC -e IOSCHED_CFQ
+          # 6. Filesystems (ext4, exFAT, NTFS RW, F2FS)
+          for sym in F2FS_FS F2FS_FS_XATTR F2FS_FS_POSIX_ACL F2FS_FS_SECURITY \
+                     EXFAT_FS EXFAT_DISCARD NTFS_FS NTFS_RW; do
+            $SC -e "$sym"
+          done
 
-          # 7. Profile-specific tuning
-          if [ "$PROFILE" = "balanced" ]; then
-            $SC --set-str LOCALVERSION "-Sakura-Harian"
-            $SC -e HZ_250
-            $SC -d HZ_100 -d HZ_300
-            $SC -e WQ_POWER_EFFICIENT_DEFAULT
-            $SC -e DEFAULT_CFQ
-            $SC -d DEFAULT_DEADLINE -d DEFAULT_NOOP
-            $SC --set-str DEFAULT_IOSCHED "cfq"
-          elif [ "$PROFILE" = "performance" ]; then
-            $SC --set-str LOCALVERSION "-Sakura-Performa"
-            $SC -e HZ_300
-            $SC -d HZ_100 -d HZ_250
-            $SC -d WQ_POWER_EFFICIENT_DEFAULT
-            $SC -e DEFAULT_DEADLINE
-            $SC -d DEFAULT_CFQ -d DEFAULT_NOOP
-            $SC --set-str DEFAULT_IOSCHED "deadline"
-          elif [ "$PROFILE" = "battery" ]; then
-            $SC --set-str LOCALVERSION "-Sakura-Hemat"
-            $SC -e HZ_100
-            $SC -d HZ_250 -d HZ_300
-            $SC -e NO_HZ_IDLE
-            $SC -e WQ_POWER_EFFICIENT_DEFAULT
-            $SC -e DEFAULT_NOOP
-            $SC -d DEFAULT_CFQ -d DEFAULT_DEADLINE
-            $SC --set-str DEFAULT_IOSCHED "noop"
-          fi
+          # 7. Memory & ZRAM
+          for sym in ZRAM ZSMALLOC CLEANCACHE FRONTSWAP KSM \
+                     CRYPTO_LZ4 LZ4_COMPRESS LZ4_DECOMPRESS; do
+            $SC -e "$sym"
+          done
 
-          $SC -d LOCALVERSION_AUTO
+          # 8. USB Gadget / HID
+          for sym in USB_CONFIGFS USB_CONFIGFS_F_HID; do
+            $SC -e "$sym"
+          done
+
+          # 9. CPU governors & I/O schedulers (default I/O: deadline)
+          for sym in CPU_FREQ_GOV_SCHEDPLUS CPU_FREQ_GOV_SCHEDUTIL \
+                     CPU_FREQ_GOV_INTERACTIVE CPU_FREQ_GOV_ONDEMAND \
+                     CPU_FREQ_GOV_CONSERVATIVE CPU_FREQ_GOV_POWERSAVE \
+                     CPU_FREQ_GOV_PERFORMANCE CPU_FREQ_GOV_USERSPACE \
+                     IOSCHED_NOOP IOSCHED_DEADLINE IOSCHED_CFQ \
+                     DEFAULT_DEADLINE; do
+            $SC -e "$sym"
+          done
+          $SC -d DEFAULT_CFQ -d DEFAULT_NOOP
+          $SC --set-str DEFAULT_IOSCHED "deadline"
+
+          # 10. Responsive defaults (factory OPP safe)
+          $SC -e HZ_300
+          $SC -d HZ_100 -d HZ_250
+          $SC -e NO_HZ_IDLE
+          $SC -e PREEMPT
+          $SC -d WQ_POWER_EFFICIENT_DEFAULT
 
           make O=out olddefconfig
 
-          echo "=== VERIFY FINAL CONFIG ($PROFILE) ==="
-          grep -E "CONFIG_(LOCALVERSION|TCP_CONG_BBR|DEFAULT_TCP_CONG|WIREGUARD|ZRAM|CRYPTO_LZ4|HZ_100|HZ_250|HZ_300|WQ_POWER_EFFICIENT_DEFAULT|DEFAULT_IOSCHED|CPU_FREQ_DEFAULT_GOV_SCHEDUTIL|SLUB_DEBUG_ON|PAGE_OWNER|DEBUG_PREEMPT|DEBUG_INFO)=" out/.config || true
+          echo "=== VERIFY TATSUMAKI FINAL CONFIG ==="
+          grep -E "CONFIG_(LOCALVERSION|DEBUG_INFO|SCHED_DEBUG|DETECT_HUNG_TASK|TCP_CONG_BBR|TCP_CONG_WESTWOOD|DEFAULT_TCP_CONG|NET_SCH_FQ|NET_SCH_FQ_CODEL|WIREGUARD|IP_NF_TARGET_TTL|IP6_NF_TARGET_HL|F2FS_FS|ZRAM|KSM|CLEANCACHE|FRONTSWAP|USB_CONFIGFS_F_HID|HZ_300|NO_HZ_IDLE|PREEMPT|WQ_POWER_EFFICIENT_DEFAULT|DEFAULT_IOSCHED|CPU_FREQ_GOV_SCHEDUTIL|CPU_FREQ_GOV_CONSERVATIVE|CPU_FREQ_GOV_SCHEDPLUS)=" out/.config || true
 
-      - name: Compile kernel (${{ matrix.profile }})
+      - name: Compile Tatsumaki Kernel
         run: |
           export PATH="$HOME/toolchains/clang-4691093/bin:$HOME/toolchains/aarch64-linux-android-4.9/bin:$PATH"
           export ARCH=arm64
@@ -323,8 +313,104 @@ jobs:
 
           ls -lh out/arch/arm64/boot/Image.gz-dtb
 
-      - name: Upload Image.gz-dtb artifact (${{ matrix.profile }})
+      - name: Package Tatsumaki AnyKernel3 zip (with rootless init rc)
+        run: |
+          AK3="$HOME/AnyKernel3"
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git "$AK3"
+          cp out/arch/arm64/boot/Image.gz-dtb "$AK3/Image.gz-dtb"
+
+          cat << 'EOF' > "$AK3/tatsumaki.rc"
+          on property:sys.boot_completed=1
+              # Responsiveness: gentle top-app boost
+              write /dev/stune/top-app/schedtune.boost 15
+              write /dev/stune/top-app/schedtune.prefer_idle 1
+
+              # eMMC 5.1 queue tuning
+              write /sys/block/mmcblk0/queue/scheduler deadline
+              write /sys/block/mmcblk0/queue/iostats 0
+              write /sys/block/mmcblk0/queue/read_ahead_kb 512
+              write /sys/block/mmcblk0/queue/add_random 0
+
+              # VM tuning (safe for 2 GB - 4 GB RAM CPH2083)
+              write /proc/sys/vm/swappiness 100
+              write /proc/sys/vm/vfs_cache_pressure 60
+              write /proc/sys/vm/dirty_background_ratio 3
+              write /proc/sys/vm/dirty_ratio 15
+              write /proc/sys/vm/page-cluster 0
+
+              # Networking: override ROM cubic back to BBR after boot
+              write /proc/sys/net/ipv4/tcp_congestion_control bbr
+          EOF
+
+          cat << 'EOF' > "$AK3/anykernel.sh"
+          ### AnyKernel3 Ramdisk Mod Script
+          ## osm0sis @ xda-developers
+
+          ### AnyKernel setup
+          properties() { '
+          kernel.string=Tatsumaki Kernel for Oppo A12 (CPH2083 / OP4BFB)
+          do.devicecheck=0
+          do.modules=0
+          do.systemless=0
+          do.cleanup=1
+          do.cleanuponabort=0
+          supported.versions=
+          supported.patchlevels=
+          '; }
+
+          ### AnyKernel install attributes
+          BLOCK=auto;
+          IS_SLOT_DEVICE=0;
+          RAMDISK_COMPRESSION=auto;
+          PATCH_VBMETA_FLAG=auto;
+
+          ### AnyKernel methods (DO NOT CHANGE)
+          . tools/ak3-core.sh;
+
+          ### AnyKernel install
+          dump_boot;
+          write_boot;
+
+          ### Install rootless init tuning (works rooted & unrooted)
+          ui_print " ";
+          ui_print "Installing /system/etc/init/tatsumaki.rc...";
+          SYS_MNT="";
+          if [ -d /system_root/system/etc/init ]; then
+            mount -o rw,remount /system_root 2>/dev/null || mount -o rw /system_root 2>/dev/null || true;
+            SYS_MNT="/system_root/system/etc/init";
+          elif [ -d /system/etc/init ]; then
+            mount -o rw,remount /system 2>/dev/null || mount -o rw /system 2>/dev/null || true;
+            SYS_MNT="/system/etc/init";
+          else
+            mkdir -p /system_root;
+            if mount -t ext4 -o rw /dev/block/by-name/system /system_root 2>/dev/null; then
+              if [ -d /system_root/system/etc/init ]; then
+                SYS_MNT="/system_root/system/etc/init";
+              elif [ -d /system_root/etc/init ]; then
+                SYS_MNT="/system_root/etc/init";
+              fi;
+            fi;
+          fi;
+
+          if [ -n "$SYS_MNT" ]; then
+            cp -f "$AKHOME/tatsumaki.rc" "$SYS_MNT/tatsumaki.rc";
+            chmod 0644 "$SYS_MNT/tatsumaki.rc";
+            chown 0:0 "$SYS_MNT/tatsumaki.rc";
+            chcon u:object_r:system_file:s0 "$SYS_MNT/tatsumaki.rc" 2>/dev/null || true;
+            ui_print "OK! tatsumaki.rc installed to $SYS_MNT/tatsumaki.rc";
+          else
+            ui_print "WARN: /system/etc/init not found, skipping tatsumaki.rc";
+          fi;
+          sync;
+          EOF
+
+          chmod +x "$AK3/anykernel.sh"
+          cd "$AK3"
+          zip -r9 "$GITHUB_WORKSPACE/Tatsumaki-Kernel-CPH2083.zip" . -x ".git*" -x "README.md" -x "*placeholder"
+          ls -lh "$GITHUB_WORKSPACE/Tatsumaki-Kernel-CPH2083.zip"
+
+      - name: Upload Tatsumaki-Kernel-CPH2083.zip
         uses: actions/upload-artifact@v4
         with:
-          name: Image.gz-dtb-CPH2083-${{ matrix.profile }}
-          path: out/arch/arm64/boot/Image.gz-dtb
+          name: Tatsumaki-Kernel-CPH2083
+          path: Tatsumaki-Kernel-CPH2083.zip
