@@ -568,8 +568,8 @@ jobs:
           if "0xDEADBEEFU" not in t:
               if "#include <asm/unistd.h>" not in t and "#include <linux/unistd.h>" not in t:
                   t = "#include <linux/unistd.h>\n" + t
-              m = re.search(r'(?m)^([ \t]*).*seccomp_run_filters\(', t)
-              assert m, "seccomp_run_filters not found in kernel/seccomp.c"
+              m = re.search(r'(?m)^([ \t]+[a-zA-Z0-9_]+\s*=\s*seccomp_run_filters\()', t)
+              assert m, "call site '= seccomp_run_filters(' not found in kernel/seccomp.c"
               hook = (
                   "#ifdef CONFIG_KSU\n"
                   "\tif (sd && sd->nr == __NR_reboot &&\n"
@@ -579,7 +579,11 @@ jobs:
               )
               t = t[:m.start()] + hook + t[m.start():]
               open(p, "w").write(t)
-              print("OK: kernel/seccomp.c patched (bypass seccomp for KSU __NR_reboot 0xDEADBEEF)")
+              print("OK: kernel/seccomp.c patched at call site:")
+              line_no = t[:m.start()].count("\n")
+              ctx = t.splitlines()[max(0, line_no - 2):line_no + 8]
+              for cl in ctx:
+                  print("  " + cl)
           EOF
 
       - name: Configure Tatsumaki-KSU-Next
