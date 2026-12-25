@@ -217,7 +217,7 @@ jobs:
           print("OK! touchpanel_common_driver.c DT2W resume fix applied")
           EOF
 
-      - name: Integrate KernelSU-Next (legacy + 4.9 compat + vfs_read + seccomp bypass + path_umount + struct_size)
+      - name: Integrate KernelSU-Next (legacy + 4.9 compat + global kernel_read/write fix + seccomp bypass)
         run: |
           if [ ! -f include/linux/overflow.h ]; then
             cat > include/linux/overflow.h << 'EOF'
@@ -263,93 +263,31 @@ jobs:
           print(f"OK: bypassed {n} data_app_magic check(s) in throne_tracker.c")
           EOF
 
+          # GLOBAL FIX FOR LINUX 4.9:
+          # Linux 4.9 kernel_read(file, offset, addr, count) and kernel_write(file, buf, count, pos)
+          # have DIFFERENT signatures than 4.14+ kernel_read(file, buf, count, &pos) / kernel_write(file, buf, count, &pos).
+          # Replace ALL kernel_read( and kernel_write( inside KernelSU-Next/kernel/ with vfs_read/vfs_write wrappers.
           python3 - << 'EOF'
-          import re
-          p = "KernelSU-Next/kernel/manager/apk_sign.c"
-          t = open(p, "r").read()
+          import os, re
 
-          # FIX: On Linux 4.9, kernel_read(fp, buf, count, &pos) returned -22 (-EINVAL) even for kmalloc(4096).
-          # Insert ksu_apk_read() right after the opening #include block (first 60 lines only).
-          helper = (
-              "#include <linux/uaccess.h>\n"
-              "static ssize_t ksu_apk_read(struct file *fp, void *buf, size_t count, loff_t *pos)\n"
-              "{\n"
-              "\tmm_segment_t old_fs = get_fs();\n"
-              "\tssize_t ret;\n"
-              "\tset_fs(KERNEL_DS);\n"
-              "\tret = vfs_read(fp, (__force char __user *)buf, count, pos);\n"
-              "\tset_fs(old_fs);\n"
-              "\treturn ret;\n"
-              "}\n\n"
-          )
-          top_lines = t.splitlines(True)
-          last_inc_idx = -1
-          for idx, ln in enumerate(top_lines[:60]):
-              if ln.lstrip().startswith("#include"):
-                  last_inc_idx = idx
-          assert last_inc_idx >= 0, "No top #include found in apk_sign.c"
-          top_lines.insert(last_inc_idx + 1, "\n" + helper)
-          t = "".join(top_lines)
-
-          t, n_kr = re.subn(r'\bkernel_read\s*\(', 'ksu_apk_read(', t)
-          assert n_kr >= 2, f"Expected >=2 kernel_read() calls in apk_sign.c, got {n_kr}"
-          print(f"OK: inserted ksu_apk_read after line {last_inc_idx + 1}, replaced {n_kr} kernel_read() calls")
-
-          old_read = "\t\tif (ksu_apk_read(fp, eocd_buffer, search_size, &pos) != search_size) {\n\t\t\tkvfree(eocd_buffer);\n\t\t\tgoto clean;\n\t\t}"
-          new_read = (
-              "\t\t{\n"
-              "\t\t\tunsigned char *kb = kmalloc(4096, GFP_KERNEL);\n"
-              "\t\t\tsize_t done = 0;\n"
-              "\t\t\tssize_t rr = 0;\n"
-              "\t\t\tif (!kb) {\n"
-              "\t\t\t\tif (strstr(path, \"ksunext\")) pr_info(\"[KSUDBG] fail: kb alloc\\n\");\n"
-              "\t\t\t\tkvfree(eocd_buffer);\n"
-              "\t\t\t\tgoto clean;\n"
-              "\t\t\t}\n"
-              "\t\t\twhile (done < search_size) {\n"
-              "\t\t\t\tsize_t chunk = min_t(size_t, 4096, search_size - done);\n"
-              "\t\t\t\trr = ksu_apk_read(fp, kb, chunk, &pos);\n"
-              "\t\t\t\tif (rr <= 0)\n"
-              "\t\t\t\t\tbreak;\n"
-              "\t\t\t\tmemcpy(eocd_buffer + done, kb, rr);\n"
-              "\t\t\t\tdone += rr;\n"
-              "\t\t\t}\n"
-              "\t\t\tkfree(kb);\n"
-              "\t\t\tif (done != search_size) {\n"
-              "\t\t\t\tif (strstr(path, \"ksunext\")) pr_info(\"[KSUDBG] fail: eocd read done=%zu exp=%ld last_rr=%zd\\n\", done, search_size, rr);\n"
-              "\t\t\t\tkvfree(eocd_buffer);\n"
-              "\t\t\t\tgoto clean;\n"
-              "\t\t\t}\n"
-              "\t\t}"
-          )
-          assert old_read in t, "eocd ksu_apk_read pattern not found in apk_sign.c"
-          t = t.replace(old_read, new_read, 1)
-
-          repls = [
-              (
-                  "\tfile_size = generic_file_llseek(fp, 0, SEEK_END);\n\tif (file_size < 0)\n\t\tgoto clean;",
-                  "\tfile_size = generic_file_llseek(fp, 0, SEEK_END);\n"
-                  "\tif (strstr(path, \"ksunext\"))\n"
-                  "\t\tpr_info(\"[KSUDBG] path=%s file_size=%lld\\n\", path, file_size);\n"
-                  "\tif (file_size < 0) {\n"
-                  "\t\tif (strstr(path, \"ksunext\")) pr_info(\"[KSUDBG] fail: file_size<0\\n\");\n"
-                  "\t\tgoto clean;\n\t}"
-              ),
-              (
-                  "\tif (certificate_size != expected_size)\n\t\treturn false;",
-                  "\tif (certificate_size != expected_size) {\n"
-                  "\t\tpr_info(\"[KSUDBG] check_block: cert_size=%u exp=%u\\n\", certificate_size, expected_size);\n"
-                  "\t\treturn false;\n\t}"
-              ),
-          ]
-          applied = 0
-          for old, new in repls:
-              if old in t:
-                  t = t.replace(old, new, 1)
-                  applied += 1
-          assert applied == len(repls), f"Only injected {applied}/{len(repls)} [KSUDBG] points"
-          open(p, "w").write(t)
-          print(f"OK: apk_sign.c patched cleanly (ksu_apk_read + kmalloc(4096) + {applied}/{len(repls)} KSUDBG)")
+          root = "KernelSU-Next/kernel"
+          total_r = 0
+          total_w = 0
+          for dirpath, _, filenames in os.walk(root):
+              for fn in filenames:
+                  if not fn.endswith((".c", ".h")) or fn == "ksu_49_compat.h":
+                      continue
+                  fp = os.path.join(dirpath, fn)
+                  txt = open(fp, "r", errors="replace").read()
+                  new_txt, nr = re.subn(r'\bkernel_read\s*\(', 'ksu_49_kernel_read(', txt)
+                  new_txt, nw = re.subn(r'\bkernel_write\s*\(', 'ksu_49_kernel_write(', new_txt)
+                  if nr or nw:
+                      open(fp, "w").write(new_txt)
+                      print(f"OK: {fp}: kernel_read={nr}, kernel_write={nw}")
+                      total_r += nr
+                      total_w += nw
+          print(f"TOTAL REPLACED: kernel_read={total_r}, kernel_write={total_w}")
+          assert total_r >= 3, f"Expected >=3 kernel_read replacements, got {total_r}"
           EOF
 
           cat > KernelSU-Next/kernel/ksu_49_compat.h << 'EOF'
@@ -358,6 +296,8 @@ jobs:
           #define __KSU_49_COMPAT_H
           #include <linux/version.h>
           #include <linux/types.h>
+          #include <linux/fs.h>
+          #include <linux/uaccess.h>
           #ifndef struct_size
           #define struct_size(p, member, count) \
               (sizeof(*(p)) + (size_t)(count) * sizeof(*(p)->member))
@@ -395,6 +335,29 @@ jobs:
               bytes = n * size;
               return kmalloc(bytes, flags) ?: vmalloc(bytes);
           }
+          #endif
+          #if LINUX_VERSION_CODE < KERNEL_VERSION(4, 14, 0)
+          static inline ssize_t ksu_49_kernel_read(struct file *fp, void *buf, size_t count, loff_t *pos)
+          {
+              mm_segment_t old_fs = get_fs();
+              ssize_t ret;
+              set_fs(KERNEL_DS);
+              ret = vfs_read(fp, (__force char __user *)buf, count, pos);
+              set_fs(old_fs);
+              return ret;
+          }
+          static inline ssize_t ksu_49_kernel_write(struct file *fp, const void *buf, size_t count, loff_t *pos)
+          {
+              mm_segment_t old_fs = get_fs();
+              ssize_t ret;
+              set_fs(KERNEL_DS);
+              ret = vfs_write(fp, (__force const char __user *)buf, count, pos);
+              set_fs(old_fs);
+              return ret;
+          }
+          #else
+          #define ksu_49_kernel_read  kernel_read
+          #define ksu_49_kernel_write kernel_write
           #endif
           #endif /* __KSU_49_COMPAT_H */
           EOF
@@ -579,11 +542,7 @@ jobs:
               )
               t = t[:m.start()] + hook + t[m.start():]
               open(p, "w").write(t)
-              print("OK: kernel/seccomp.c patched at call site:")
-              line_no = t[:m.start()].count("\n")
-              ctx = t.splitlines()[max(0, line_no - 2):line_no + 8]
-              for cl in ctx:
-                  print("  " + cl)
+              print("OK: kernel/seccomp.c patched at call site")
           EOF
 
       - name: Configure Tatsumaki-KSU-Next
