@@ -217,7 +217,7 @@ jobs:
           print("OK! touchpanel_common_driver.c DT2W resume fix applied")
           EOF
 
-      - name: Integrate KernelSU-Next (legacy + 4.9 compat + vfs_read fix in apk_sign.c + path_umount + struct_size)
+      - name: Integrate KernelSU-Next (legacy + 4.9 compat + vfs_read + seccomp bypass + path_umount + struct_size)
         run: |
           if [ ! -f include/linux/overflow.h ]; then
             cat > include/linux/overflow.h << 'EOF'
@@ -561,6 +561,25 @@ jobs:
               t = t[:m2.start(2)] + hook + t[m2.start(2):]
               open(p, "w").write(t)
               print("OK: kernel/reboot.c patched")
+
+          # 6. kernel/seccomp.c — allow KernelSU-Next reboot supercall magic (0xDEADBEEF) through seccomp on Linux 4.9
+          p = "kernel/seccomp.c"
+          t = open(p, "r").read()
+          if "0xDEADBEEFU" not in t:
+              if "#include <asm/unistd.h>" not in t and "#include <linux/unistd.h>" not in t:
+                  t = "#include <linux/unistd.h>\n" + t
+              m = re.search(r'(?m)^([ \t]*).*seccomp_run_filters\(', t)
+              assert m, "seccomp_run_filters not found in kernel/seccomp.c"
+              hook = (
+                  "#ifdef CONFIG_KSU\n"
+                  "\tif (sd && sd->nr == __NR_reboot &&\n"
+                  "\t    (unsigned int)sd->args[0] == 0xDEADBEEFU)\n"
+                  "\t\treturn 0;\n"
+                  "#endif\n"
+              )
+              t = t[:m.start()] + hook + t[m.start():]
+              open(p, "w").write(t)
+              print("OK: kernel/seccomp.c patched (bypass seccomp for KSU __NR_reboot 0xDEADBEEF)")
           EOF
 
       - name: Configure Tatsumaki-KSU-Next
