@@ -1,4 +1,4 @@
-name: Build Tatsumaki-KSU-Next CPH2083
+name: Build Tatsumaki-KSU-Next (CPH2083 Clean)
 
 on:
   workflow_dispatch:
@@ -6,12 +6,13 @@ on:
 jobs:
   build:
     runs-on: ubuntu-22.04
-
     steps:
       - name: Checkout kernel source
         uses: actions/checkout@v4
         with:
+          repository: tatsumaki-afk/Kernel_CPH2083
           ref: android-9
+          fetch-depth: 1
 
       - name: Install build dependencies
         run: |
@@ -32,31 +33,16 @@ jobs:
           "$HOME/toolchain/clang/bin/clang" --version | head -n 2
           "$HOME/toolchain/gcc64/bin/aarch64-linux-android-gcc" --version | head -n 1
 
-      - name: Fix broken FIXME flags in kernel/module.c
+      - name: Verify stock-module compat flags in kernel/module.c
         run: |
           python3 - << 'EOF'
-          import re
           p = "kernel/module.c"
-          txt = open(p, "r").read()
-          old_blk = (
-              "\t//FIXME\n"
-              "\tflags |= MODULE_INIT_IGNORE_MODVERSIONS;\n"
-              "\tflags |= MODULE_INIT_IGNORE_VERMAGIC;\n"
-          )
-          if old_blk in txt:
-              txt = txt.replace(old_blk, "\t/* removed broken FIXME that blocked all .ko loading */\n", 1)
-              open(p, "w").write(txt)
-              print("OK: removed //FIXME IGNORE_MODVERSIONS + IGNORE_VERMAGIC from kernel/module.c")
-          else:
-              txt2, n = re.subn(
-                  r'^[ \t]*flags\s*\|=\s*MODULE_INIT_IGNORE_(MODVERSIONS|VERMAGIC);\s*\n',
-                  '',
-                  txt,
-                  flags=re.M
-              )
-              assert n == 2, f"Expected 2 IGNORE_* lines, removed {n}"
-              open(p, "w").write(txt2)
-              print(f"OK: removed {n} IGNORE_* lines from kernel/module.c")
+          t = open(p, "r").read()
+          f1 = "flags |= MODULE_INIT_IGNORE_MODVERSIONS;"
+          f2 = "flags |= MODULE_INIT_IGNORE_VERMAGIC;"
+          assert f1 in t, f"Missing {f1} in {p}"
+          assert f2 in t, f"Missing {f2} in {p}"
+          print("OK: confirmed MODULE_INIT_IGNORE_MODVERSIONS + MODULE_INIT_IGNORE_VERMAGIC in kernel/module.c")
           EOF
 
       - name: Patch missing nt36525b_huaxianB LCM and filter CONFIG_CUSTOM_KERNEL_LCM
@@ -96,23 +82,23 @@ jobs:
                       if new_f != old_f:
                           os.remove(old_f)
 
-                  for lst in [
-                      os.path.join(lcm_dir, "mt65xx_lcm_list.c"),
-                      os.path.join(lcm_dir, "mt65xx_lcm_list.h"),
-                      os.path.join(lcm_dir, "inc/lcm_drv.h"),
-                  ]:
-                      if not os.path.isfile(lst):
-                          continue
-                      txt = open(lst, "r", errors="replace").read()
-                      if target in txt:
-                          continue
-                      if "nt36525b_huaxian_hdp_dsi_vdo" in txt:
-                          new_lines = []
-                          for line in txt.splitlines(True):
-                              new_lines.append(line)
-                              if "nt36525b_huaxian_hdp_dsi_vdo" in line:
-                                  new_lines.append(line.replace("nt36525b_huaxian_hdp_dsi_vdo", target))
-                          open(lst, "w").write("".join(new_lines))
+          for lst in [
+              os.path.join(lcm_dir, "mt65xx_lcm_list.c"),
+              os.path.join(lcm_dir, "mt65xx_lcm_list.h"),
+              os.path.join(lcm_dir, "inc/lcm_drv.h"),
+          ]:
+              if not os.path.isfile(lst):
+                  continue
+              txt = open(lst, "r", errors="replace").read()
+              if target in txt:
+                  continue
+              if "nt36525b_huaxian_hdp_dsi_vdo" in txt:
+                  new_lines = []
+                  for line in txt.splitlines(True):
+                      new_lines.append(line)
+                      if "nt36525b_huaxian_hdp_dsi_vdo" in line:
+                          new_lines.append(line.replace("nt36525b_huaxian_hdp_dsi_vdo", target))
+                  open(lst, "w").write("".join(new_lines))
 
           defcfg = "arch/arm64/configs/stock_19451_defconfig"
           txt = open(defcfg, "r").read()
@@ -195,6 +181,7 @@ jobs:
           )
           assert old_fw in txt, "old_fw tidak ditemukan"
           txt = txt.replace(old_fw, new_fw, 1)
+
           open(p, "w").write(txt)
           print("OK! touch.c patched cleanly")
 
@@ -232,7 +219,7 @@ jobs:
           print("OK! touchpanel_common_driver.c DT2W resume fix applied")
           EOF
 
-      - name: Integrate KernelSU-Next (legacy branch + manual hooks + 4.9 compat + path_umount + KSUDBG)
+      - name: Integrate KernelSU-Next (legacy branch + manual hooks + 4.9 compat + path_umount + struct_size + KSUDBG)
         run: |
           if [ ! -f include/linux/overflow.h ]; then
             cat > include/linux/overflow.h << 'EOF'
@@ -240,22 +227,12 @@ jobs:
           #define __LINUX_OVERFLOW_H
           #include <linux/compiler.h>
           #include <linux/types.h>
-          #include <linux/stddef.h>
           #define check_add_overflow(a, b, d) __builtin_add_overflow(a, b, d)
           #define check_sub_overflow(a, b, d) __builtin_sub_overflow(a, b, d)
           #define check_mul_overflow(a, b, d) __builtin_mul_overflow(a, b, d)
           #ifndef struct_size
           #define struct_size(p, member, count) \
-            (offsetof(typeof(*(p)), member) + (size_t)(count) * sizeof(*(p)->member))
-          #endif
-          #ifndef array_size
-          #define array_size(a, b) ((size_t)(a) * (size_t)(b))
-          #endif
-          #ifndef size_add
-          #define size_add(a, b) ((size_t)(a) + (size_t)(b))
-          #endif
-          #ifndef size_mul
-          #define size_mul(a, b) ((size_t)(a) * (size_t)(b))
+              (sizeof(*(p)) + (size_t)(count) * sizeof(*(p)->member))
           #endif
           #endif
           EOF
@@ -283,15 +260,14 @@ jobs:
               r'if (0 /* bypass strict data_app_magic check for legacy */)',
               t
           )
-          if n:
-              open(p, "w").write(t2)
-              print(f"OK: bypassed {n} data_app_magic check(s) in throne_tracker.c")
+          assert n >= 1, "data_app_magic check not found in throne_tracker.c"
+          open(p, "w").write(t2)
+          print(f"OK: bypassed {n} data_app_magic check(s) in throne_tracker.c")
           EOF
 
           python3 - << 'EOF'
           p = "KernelSU-Next/kernel/manager/apk_sign.c"
           t = open(p, "r").read()
-
           repls = [
               (
                   "\tfile_size = generic_file_llseek(fp, 0, SEEK_END);\n\tif (file_size < 0)\n\t\tgoto clean;",
@@ -343,6 +319,7 @@ jobs:
               if old in t:
                   t = t.replace(old, new, 1)
                   applied += 1
+          assert applied == len(repls), f"Only injected {applied}/{len(repls)} [KSUDBG] points into apk_sign.c"
           open(p, "w").write(t)
           print(f"OK: injected {applied}/{len(repls)} targeted [KSUDBG] points into apk_sign.c")
           EOF
@@ -351,16 +328,12 @@ jobs:
           /* SPDX-License-Identifier: GPL-2.0 */
           #ifndef __KSU_49_COMPAT_H
           #define __KSU_49_COMPAT_H
-
           #include <linux/version.h>
           #include <linux/types.h>
-          #include <linux/stddef.h>
-
           #ifndef struct_size
           #define struct_size(p, member, count) \
-            (offsetof(typeof(*(p)), member) + (size_t)(count) * sizeof(*(p)->member))
+              (sizeof(*(p)) + (size_t)(count) * sizeof(*(p)->member))
           #endif
-
           #if LINUX_VERSION_CODE < KERNEL_VERSION(4, 16, 0)
           #include <linux/poll.h>
           typedef unsigned int __poll_t;
@@ -383,7 +356,6 @@ jobs:
           #define EPOLLWRNORM  POLLWRNORM
           #endif
           #endif
-
           #if LINUX_VERSION_CODE < KERNEL_VERSION(4, 12, 0)
           #include <linux/slab.h>
           #include <linux/vmalloc.h>
@@ -396,7 +368,6 @@ jobs:
               return kmalloc(bytes, flags) ?: vmalloc(bytes);
           }
           #endif
-
           #endif /* __KSU_49_COMPAT_H */
           EOF
 
@@ -407,7 +378,6 @@ jobs:
 
           python3 - << 'EOF'
           import re
-
           ns = "fs/namespace.c"
           nt = open(ns, "r").read()
           if "int path_umount(" not in nt:
@@ -449,15 +419,14 @@ jobs:
 
           ih = "fs/internal.h"
           it = open(ih, "r").read()
-          if "int path_umount(struct path *path, int flags);" not in it:
-              it = it + "\nint path_umount(struct path *path, int flags);\n"
+          if "path_umount(" not in it:
+              it = it + "\nextern int path_umount(struct path *path, int flags);\n"
               open(ih, "w").write(it)
               print("OK: declared path_umount() in fs/internal.h")
           EOF
 
           python3 - << 'EOF'
           import re
-
           # 1. fs/exec.c
           p = "fs/exec.c"
           t = open(p, "r").read()
@@ -472,27 +441,14 @@ jobs:
               m = re.search(r'(?m)^int\s+do_execve\s*\(', t)
               assert m, "do_execve not found in fs/exec.c"
               t = t[:m.start()] + decl + t[m.start():]
-
-              pat_exec = r'(int\s+do_execve\s*\([^)]*\)\s*\{.*?return\s+do_execveat_common\s*\()'
-              m1 = re.search(pat_exec, t, flags=re.S)
+              m1 = re.search(r'(int\s+do_execve\s*\([^)]*\)\s*\{.*?return\s+do_execveat_common\s*\()', t, flags=re.S)
               assert m1, "do_execve return not found"
-              hook1 = (
-                  "#ifdef CONFIG_KSU\n"
-                  "\tksu_handle_execveat((int *)AT_FDCWD, &filename, &argv, &envp, 0);\n"
-                  "#endif\n\t"
-              )
+              hook1 = "#ifdef CONFIG_KSU\n\tksu_handle_execveat((int *)AT_FDCWD, &filename, &argv, &envp, 0);\n#endif\n\t"
               t = t[:m1.end() - len("return do_execveat_common(")] + hook1 + t[m1.end() - len("return do_execveat_common("):]
-
-              pat_cexec = r'(static\s+int\s+compat_do_execve\s*\([^)]*\)\s*\{.*?return\s+do_execveat_common\s*\()'
-              m2 = re.search(pat_cexec, t, flags=re.S)
+              m2 = re.search(r'(static\s+int\s+compat_do_execve\s*\([^)]*\)\s*\{.*?return\s+do_execveat_common\s*\()', t, flags=re.S)
               assert m2, "compat_do_execve return not found"
-              hook2 = (
-                  "#ifdef CONFIG_KSU\n"
-                  "\tksu_handle_execveat((int *)AT_FDCWD, &filename, &argv, &envp, 0);\n"
-                  "#endif\n\t"
-              )
+              hook2 = "#ifdef CONFIG_KSU\n\tksu_handle_execveat((int *)AT_FDCWD, &filename, &argv, &envp, 0);\n#endif\n\t"
               t = t[:m2.end() - len("return do_execveat_common(")] + hook2 + t[m2.end() - len("return do_execveat_common("):]
-
               open(p, "w").write(t)
               print("OK: fs/exec.c patched")
 
@@ -510,18 +466,9 @@ jobs:
               m = re.search(r'(?m)^SYSCALL_DEFINE3\s*\(\s*faccessat\b', t)
               assert m, "SYSCALL_DEFINE3(faccessat) not found in fs/open.c"
               t = t[:m.start()] + decl + t[m.start():]
-
-              m2 = re.search(
-                  r'(SYSCALL_DEFINE3\s*\(\s*faccessat\b.*?)(\n\tif\s*\(\s*mode\s*&\s*~S_IRWXO\s*\))',
-                  t,
-                  flags=re.S
-              )
+              m2 = re.search(r'(SYSCALL_DEFINE3\s*\(\s*faccessat\b.*?)(\n\tif\s*\(\s*mode\s*&\s*~S_IRWXO\s*\))', t, flags=re.S)
               assert m2, "faccessat body anchor not found"
-              hook = (
-                  "\n#ifdef CONFIG_KSU\n"
-                  "\tksu_handle_faccessat(&dfd, &filename, &mode, NULL);\n"
-                  "#endif\n"
-              )
+              hook = "\n#ifdef CONFIG_KSU\n\tksu_handle_faccessat(&dfd, &filename, &mode, NULL);\n#endif\n"
               t = t[:m2.start(2)] + hook + t[m2.start(2):]
               open(p, "w").write(t)
               print("OK: fs/open.c patched")
@@ -540,19 +487,9 @@ jobs:
               m = re.search(r'(?m)^SYSCALL_DEFINE3\s*\(\s*read\b', t)
               assert m, "SYSCALL_DEFINE3(read) not found in fs/read_write.c"
               t = t[:m.start()] + decl + t[m.start():]
-
-              m2 = re.search(
-                  r'(SYSCALL_DEFINE3\s*\(\s*read\b.*?)(\n\tif\s*\(\s*f\.file\s*\)\s*\{)',
-                  t,
-                  flags=re.S
-              )
+              m2 = re.search(r'(SYSCALL_DEFINE3\s*\(\s*read\b.*?)(\n\tif\s*\(\s*f\.file\s*\)\s*\{)', t, flags=re.S)
               assert m2, "sys_read body anchor not found"
-              hook = (
-                  "\n#ifdef CONFIG_KSU\n"
-                  "\tif (unlikely(ksu_vfs_read_hook))\n"
-                  "\t\tksu_handle_sys_read(fd, &buf, &count);\n"
-                  "#endif\n"
-              )
+              hook = "\n#ifdef CONFIG_KSU\n\tif (unlikely(ksu_vfs_read_hook))\n\t\tksu_handle_sys_read(fd, &buf, &count);\n#endif\n"
               t = t[:m2.start(2)] + hook + t[m2.start(2):]
               open(p, "w").write(t)
               print("OK: fs/read_write.c patched")
@@ -571,18 +508,9 @@ jobs:
               m = re.search(r'(?m)^SYSCALL_DEFINE4\s*\(\s*newfstatat\b', t)
               assert m, "SYSCALL_DEFINE4(newfstatat) not found in fs/stat.c"
               t = t[:m.start()] + decl + t[m.start():]
-
-              m2 = re.search(
-                  r'(SYSCALL_DEFINE4\s*\(\s*newfstatat\b.*?)(\n\terror\s*=\s*vfs_fstatat\s*\()',
-                  t,
-                  flags=re.S
-              )
+              m2 = re.search(r'(SYSCALL_DEFINE4\s*\(\s*newfstatat\b.*?)(\n\terror\s*=\s*vfs_fstatat\s*\()', t, flags=re.S)
               assert m2, "newfstatat body anchor not found"
-              hook = (
-                  "\n#ifdef CONFIG_KSU\n"
-                  "\tksu_handle_stat(&dfd, &filename, &flag);\n"
-                  "#endif\n"
-              )
+              hook = "\n#ifdef CONFIG_KSU\n\tksu_handle_stat(&dfd, &filename, &flag);\n#endif\n"
               t = t[:m2.start(2)] + hook + t[m2.start(2):]
               open(p, "w").write(t)
               print("OK: fs/stat.c patched")
@@ -599,24 +527,15 @@ jobs:
               m = re.search(r'(?m)^SYSCALL_DEFINE4\s*\(\s*reboot\b', t)
               assert m, "SYSCALL_DEFINE4(reboot) not found in kernel/reboot.c"
               t = t[:m.start()] + decl + t[m.start():]
-
-              m2 = re.search(
-                  r'(SYSCALL_DEFINE4\s*\(\s*reboot\b.*?)(\n\t/\*\s*We only trust the superuser)',
-                  t,
-                  flags=re.S
-              )
+              m2 = re.search(r'(SYSCALL_DEFINE4\s*\(\s*reboot\b.*?)(\n\t/\*\s*We only trust the superuser)', t, flags=re.S)
               assert m2, "reboot body anchor not found"
-              hook = (
-                  "\n#ifdef CONFIG_KSU\n"
-                  "\tksu_handle_sys_reboot(magic1, magic2, cmd, &arg);\n"
-                  "#endif\n"
-              )
+              hook = "\n#ifdef CONFIG_KSU\n\tksu_handle_sys_reboot(magic1, magic2, cmd, &arg);\n#endif\n"
               t = t[:m2.start(2)] + hook + t[m2.start(2):]
               open(p, "w").write(t)
               print("OK: kernel/reboot.c patched")
           EOF
 
-      - name: Configure Tatsumaki-KSU-Next (stock-compatible vermagic + modversions)
+      - name: Configure Tatsumaki-KSU-Next
         run: |
           export PATH="$HOME/toolchain/clang/bin:$HOME/toolchain/gcc64/bin:$PATH"
           export ARCH=arm64
@@ -625,22 +544,20 @@ jobs:
             CLANG_TRIPLE=aarch64-linux-gnu- \
             CROSS_COMPILE=aarch64-linux-android- \
             stock_19451_defconfig
-
           scripts/config --file out/.config \
             --enable CONFIG_KSU \
             --enable CONFIG_KSU_DEBUG \
             --disable CONFIG_KSU_KPROBE_HOOKS \
             --enable CONFIG_MODVERSIONS \
             --set-str CONFIG_LOCALVERSION ""
-
           make O=out ARCH=arm64 CC=clang \
             CLANG_TRIPLE=aarch64-linux-gnu- \
             CROSS_COMPILE=aarch64-linux-android- \
             olddefconfig
-
           echo "=== FINAL CONFIG CHECK ==="
           grep -E "CONFIG_LOCALVERSION=|CONFIG_KSU|CONFIG_MODVERSIONS|CONFIG_MODULE_SIG|CONFIG_MODULES=" out/.config
           grep -q "^CONFIG_MODVERSIONS=y" out/.config
+          grep -q "^CONFIG_KSU_DEBUG=y" out/.config
 
       - name: Compile Tatsumaki-KSU-Next Kernel
         run: |
@@ -652,14 +569,14 @@ jobs:
             CROSS_COMPILE=aarch64-linux-android- \
             Image.gz-dtb
 
-      - name: Package AnyKernel3 (boot only, ZERO touch to /vendor)
+      - name: Package AnyKernel3 ZIP (boot only, zero touch /vendor)
         run: |
-          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git AnyKernel3
-          rm -rf AnyKernel3/.git AnyKernel3/README.md AnyKernel3/LICENSE
-          cp out/arch/arm64/boot/Image.gz-dtb AnyKernel3/
-
-          cat > AnyKernel3/anykernel.sh << 'EOF'
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git ak3
+          rm -rf ak3/.git ak3/modules ak3/patch ak3/ramdisk
+          cp out/arch/arm64/boot/Image.gz-dtb ak3/Image.gz-dtb
+          cat > ak3/anykernel.sh << 'EOF'
           ### AnyKernel3 Ramdisk Mod Script
+          ## osm0sis @ xda-developers
           properties() { '
           kernel.string=Tatsumaki-KSU-Next for Oppo A12 (CPH2083/OP4BFB)
           do.devicecheck=0
@@ -669,27 +586,26 @@ jobs:
           do.cleanuponabort=0
           device.name1=CPH2083
           device.name2=OP4BFB
-          supported.versions=
-          supported.patchlevels=
           '; }
 
-          block=/dev/block/mmcblk0p30;
-          is_slot_device=0;
-          ramdisk_compression=auto;
+          BLOCK=/dev/block/mmcblk0p30;
+          IS_SLOT_DEVICE=0;
+          RAMDISK_COMPRESSION=auto;
+          PATCH_VBMETA_FLAG=auto;
+          block=$BLOCK;
+          is_slot_device=$IS_SLOT_DEVICE;
+          ramdisk_compression=$RAMDISK_COMPRESSION;
 
           . tools/ak3-core.sh;
 
           split_boot;
           flash_boot;
           EOF
+          cd ak3 && zip -r9 ../Tatsumaki-KSU-Next-CPH2083-clean-v2.zip * -x .git README.md '*placeholder'
+          ls -lh ../Tatsumaki-KSU-Next-CPH2083-clean-v2.zip
 
-          chmod 755 AnyKernel3/anykernel.sh
-          cd AnyKernel3
-          zip -r9 ../Tatsumaki-KSU-Next-CPH2083-clean.zip . -x "*.git*"
-          ls -lh ../Tatsumaki-KSU-Next-CPH2083-clean.zip
-
-      - name: Upload flashable zip
+      - name: Upload Kernel Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Tatsumaki-KSU-Next-CPH2083-clean
-          path: Tatsumaki-KSU-Next-CPH2083-clean.zip
+          name: Tatsumaki-KSU-Next-CPH2083-clean-v2
+          path: Tatsumaki-KSU-Next-CPH2083-clean-v2.zip
