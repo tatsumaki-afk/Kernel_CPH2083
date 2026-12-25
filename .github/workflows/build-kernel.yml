@@ -61,7 +61,7 @@ jobs:
           end_idx = t.find("SYSCALL_DEFINE", idx)
           last_ret = t.rfind(old_ret, idx, end_idx if end_idx != -1 else len(t))
           if last_ret != -1 and "MODDBG:" not in t[idx:end_idx]:
-              dbg = '\tif (err) pr_err("MODDBG: load_module fail name=%s err=%d\\n", info->name ?: "?", err);\n'
+              dbg = '\tif (err) pr_err("MODDBG: load_module fail err=%d\\n", err);\n'
               t = t[:last_ret] + dbg + t[last_ret:]
               open(p, "w").write(t)
               print("OK: added MODDBG error log to load_module()")
