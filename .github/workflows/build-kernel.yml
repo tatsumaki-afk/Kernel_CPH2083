@@ -1,4 +1,4 @@
-name: Build Tatsumaki-KSU-Next (CPH2083 Clean)
+name: Build Tatsumaki-KSU-Next (CPH2083)
 
 on:
   workflow_dispatch:
@@ -33,39 +33,14 @@ jobs:
           "$HOME/toolchain/clang/bin/clang" --version | head -n 2
           "$HOME/toolchain/gcc64/bin/aarch64-linux-android-gcc" --version | head -n 1
 
-      - name: Inspect and verify kernel/module.c (stock .ko compat + MODDBG)
+      - name: Verify stock-module compat flags in kernel/module.c
         run: |
           python3 - << 'EOF'
           p = "kernel/module.c"
           t = open(p, "r").read()
-          f1 = "flags |= MODULE_INIT_IGNORE_MODVERSIONS;"
-          f2 = "flags |= MODULE_INIT_IGNORE_VERMAGIC;"
-          assert f1 in t, f"Missing {f1} in {p}"
-          assert f2 in t, f"Missing {f2} in {p}"
-
-          # Print context around IGNORE flags for CI log verification
-          lines = t.splitlines()
-          for i, ln in enumerate(lines):
-              if "MODULE_INIT_IGNORE_MODVERSIONS" in ln:
-                  s = max(0, i - 5)
-                  e = min(len(lines), i + 10)
-                  print(f"=== kernel/module.c lines {s+1}-{e} ===")
-                  for j in range(s, e):
-                      print(f"{j+1:5d}: {lines[j]}")
-                  break
-
-          # Add MODDBG log on error return of load_module()
-          old_ret = "\treturn err;\n"
-          idx = t.find("static int load_module(")
-          assert idx != -1, "load_module() not found"
-          end_idx = t.find("SYSCALL_DEFINE", idx)
-          last_ret = t.rfind(old_ret, idx, end_idx if end_idx != -1 else len(t))
-          if last_ret != -1 and "MODDBG:" not in t[idx:end_idx]:
-              dbg = '\tif (err) pr_err("MODDBG: load_module fail err=%d\\n", err);\n'
-              t = t[:last_ret] + dbg + t[last_ret:]
-              open(p, "w").write(t)
-              print("OK: added MODDBG error log to load_module()")
-          print("OK: confirmed MODULE_INIT_IGNORE_MODVERSIONS + MODULE_INIT_IGNORE_VERMAGIC")
+          assert "flags |= MODULE_INIT_IGNORE_MODVERSIONS;" in t, "Missing IGNORE_MODVERSIONS"
+          assert "flags |= MODULE_INIT_IGNORE_VERMAGIC;" in t, "Missing IGNORE_VERMAGIC"
+          print("OK: confirmed IGNORE_MODVERSIONS + IGNORE_VERMAGIC in kernel/module.c")
           EOF
 
       - name: Patch missing nt36525b_huaxianB LCM and filter CONFIG_CUSTOM_KERNEL_LCM
@@ -242,7 +217,7 @@ jobs:
           print("OK! touchpanel_common_driver.c DT2W resume fix applied")
           EOF
 
-      - name: Integrate KernelSU-Next (legacy + 4.9 compat + apk_sign kmalloc bounce fix + path_umount + struct_size)
+      - name: Integrate KernelSU-Next (legacy + 4.9 compat + vfs_read fix in apk_sign.c + path_umount + struct_size)
         run: |
           if [ ! -f include/linux/overflow.h ]; then
             cat > include/linux/overflow.h << 'EOF'
@@ -274,6 +249,9 @@ jobs:
 
           curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh" | bash -s legacy
 
+          echo "=== kernel_read definition in KernelSU-Next ==="
+          grep -rn "kernel_read" KernelSU-Next/kernel/ | head -n 30
+
           python3 - << 'EOF'
           import re
           p = "KernelSU-Next/kernel/manager/throne_tracker.c"
@@ -289,11 +267,34 @@ jobs:
           EOF
 
           python3 - << 'EOF'
+          import re
           p = "KernelSU-Next/kernel/manager/apk_sign.c"
           t = open(p, "r").read()
 
-          # FIX: read eocd_buffer in 4096-byte kmalloc chunks instead of single 65557-byte kvmalloc/vmalloc read (-EINVAL/-22 on Linux 4.9)
-          old_read = "\t\tif (kernel_read(fp, eocd_buffer, search_size, &pos) != search_size) {\n\t\t\tkvfree(eocd_buffer);\n\t\t\tgoto clean;\n\t\t}"
+          # FIX: On Linux 4.9, kernel_read(fp, buf, count, &pos) returned -22 (-EINVAL) even for kmalloc(4096).
+          # Replace kernel_read() calls in apk_sign.c with ksu_apk_read() using set_fs(KERNEL_DS) + vfs_read().
+          helper = (
+              "#include <linux/uaccess.h>\n"
+              "static ssize_t ksu_apk_read(struct file *fp, void *buf, size_t count, loff_t *pos)\n"
+              "{\n"
+              "\tmm_segment_t old_fs = get_fs();\n"
+              "\tssize_t ret;\n"
+              "\tset_fs(KERNEL_DS);\n"
+              "\tret = vfs_read(fp, (__force char __user *)buf, count, pos);\n"
+              "\tset_fs(old_fs);\n"
+              "\treturn ret;\n"
+              "}\n\n"
+          )
+          m_inc = list(re.finditer(r'(?m)^#include\s+[<"][^>"]+[>"]\s*$', t))
+          assert m_inc, "No #include found in apk_sign.c"
+          ins_pos = m_inc[-1].end()
+          t = t[:ins_pos] + "\n\n" + helper + t[ins_pos:]
+
+          t, n_kr = re.subn(r'\bkernel_read\s*\(', 'ksu_apk_read(', t)
+          assert n_kr >= 2, f"Expected >=2 kernel_read() calls in apk_sign.c, got {n_kr}"
+          print(f"OK: replaced {n_kr} kernel_read() calls with ksu_apk_read() (set_fs + vfs_read)")
+
+          old_read = "\t\tif (ksu_apk_read(fp, eocd_buffer, search_size, &pos) != search_size) {\n\t\t\tkvfree(eocd_buffer);\n\t\t\tgoto clean;\n\t\t}"
           new_read = (
               "\t\t{\n"
               "\t\t\tunsigned char *kb = kmalloc(4096, GFP_KERNEL);\n"
@@ -306,7 +307,7 @@ jobs:
               "\t\t\t}\n"
               "\t\t\twhile (done < search_size) {\n"
               "\t\t\t\tsize_t chunk = min_t(size_t, 4096, search_size - done);\n"
-              "\t\t\t\trr = kernel_read(fp, kb, chunk, &pos);\n"
+              "\t\t\t\trr = ksu_apk_read(fp, kb, chunk, &pos);\n"
               "\t\t\t\tif (rr <= 0)\n"
               "\t\t\t\t\tbreak;\n"
               "\t\t\t\tmemcpy(eocd_buffer + done, kb, rr);\n"
@@ -320,7 +321,7 @@ jobs:
               "\t\t\t}\n"
               "\t\t}"
           )
-          assert old_read in t, "eocd kernel_read pattern not found in apk_sign.c"
+          assert old_read in t, "eocd ksu_apk_read pattern not found in apk_sign.c"
           t = t.replace(old_read, new_read, 1)
 
           repls = [
@@ -331,29 +332,6 @@ jobs:
                   "\t\tpr_info(\"[KSUDBG] path=%s file_size=%lld\\n\", path, file_size);\n"
                   "\tif (file_size < 0) {\n"
                   "\t\tif (strstr(path, \"ksunext\")) pr_info(\"[KSUDBG] fail: file_size<0\\n\");\n"
-                  "\t\tgoto clean;\n\t}"
-              ),
-              (
-                  "\t\tif (!eocd_found) {\n\t\t\tpr_info(\"error: cannot find eocd\\n\");\n\t\t\tgoto clean;\n\t\t}",
-                  "\t\tif (!eocd_found) {\n"
-                  "\t\t\tif (strstr(path, \"ksunext\")) pr_info(\"[KSUDBG] fail: eocd not found\\n\");\n"
-                  "\t\t\tpr_info(\"error: cannot find eocd\\n\");\n"
-                  "\t\t\tgoto clean;\n"
-                  "\t\t}\n"
-                  "\t\tif (strstr(path, \"ksunext\")) pr_info(\"[KSUDBG] eocd_offset=%lld\\n\", eocd_offset);"
-              ),
-              (
-                  "\t\tif (zip64_locator_magic == 0x07064b50)\n\t\t\tgoto clean;",
-                  "\t\tif (zip64_locator_magic == 0x07064b50) {\n"
-                  "\t\t\tif (strstr(path, \"ksunext\")) pr_info(\"[KSUDBG] fail: zip64 locator\\n\");\n"
-                  "\t\t\tgoto clean;\n"
-                  "\t\t}"
-              ),
-              (
-                  "\tif ((u64)cd_offset > (u64)eocd_offset || (u64)cd_size != (u64)eocd_offset - cd_offset)\n\t\tgoto clean;",
-                  "\tif (strstr(path, \"ksunext\")) pr_info(\"[KSUDBG] cd_offset=%u cd_size=%u\\n\", cd_offset, cd_size);\n"
-                  "\tif ((u64)cd_offset > (u64)eocd_offset || (u64)cd_size != (u64)eocd_offset - cd_offset) {\n"
-                  "\t\tif (strstr(path, \"ksunext\")) pr_info(\"[KSUDBG] fail: cd mismatch\\n\");\n"
                   "\t\tgoto clean;\n\t}"
               ),
               (
@@ -368,9 +346,9 @@ jobs:
               if old in t:
                   t = t.replace(old, new, 1)
                   applied += 1
-          assert applied == len(repls), f"Only injected {applied}/{len(repls)} [KSUDBG] points into apk_sign.c"
+          assert applied == len(repls), f"Only injected {applied}/{len(repls)} [KSUDBG] points"
           open(p, "w").write(t)
-          print(f"OK: apk_sign.c patched with kmalloc(4096) bounce buffer + {applied}/{len(repls)} [KSUDBG] points")
+          print(f"OK: apk_sign.c patched cleanly (ksu_apk_read + kmalloc(4096) + {applied}/{len(repls)} KSUDBG)")
           EOF
 
           cat > KernelSU-Next/kernel/ksu_49_compat.h << 'EOF'
@@ -608,7 +586,6 @@ jobs:
           grep -E "CONFIG_LOCALVERSION=|CONFIG_KSU|CONFIG_MODVERSIONS|CONFIG_MODULE_FORCE_LOAD|CONFIG_MODULE_SIG|CONFIG_MODULES=" out/.config
           grep -q "^CONFIG_MODVERSIONS=y" out/.config
           grep -q "^CONFIG_MODULE_FORCE_LOAD=y" out/.config
-          grep -q "^CONFIG_KSU_DEBUG=y" out/.config
 
       - name: Compile Tatsumaki-KSU-Next Kernel
         run: |
@@ -652,11 +629,11 @@ jobs:
           split_boot;
           flash_boot;
           EOF
-          cd ak3 && zip -r9 ../Tatsumaki-KSU-Next-CPH2083-clean-v3.zip * -x .git README.md '*placeholder'
-          ls -lh ../Tatsumaki-KSU-Next-CPH2083-clean-v3.zip
+          cd ak3 && zip -r9 ../Tatsumaki-KSU-Next-CPH2083.zip * -x .git README.md '*placeholder'
+          ls -lh ../Tatsumaki-KSU-Next-CPH2083.zip
 
       - name: Upload Kernel Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Tatsumaki-KSU-Next-CPH2083-clean-v3
-          path: Tatsumaki-KSU-Next-CPH2083-clean-v3.zip
+          name: Tatsumaki-KSU-Next-CPH2083
+          path: Tatsumaki-KSU-Next-CPH2083.zip
