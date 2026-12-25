@@ -249,9 +249,6 @@ jobs:
 
           curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh" | bash -s legacy
 
-          echo "=== kernel_read definition in KernelSU-Next ==="
-          grep -rn "kernel_read" KernelSU-Next/kernel/ | head -n 30
-
           python3 - << 'EOF'
           import re
           p = "KernelSU-Next/kernel/manager/throne_tracker.c"
@@ -272,7 +269,7 @@ jobs:
           t = open(p, "r").read()
 
           # FIX: On Linux 4.9, kernel_read(fp, buf, count, &pos) returned -22 (-EINVAL) even for kmalloc(4096).
-          # Replace kernel_read() calls in apk_sign.c with ksu_apk_read() using set_fs(KERNEL_DS) + vfs_read().
+          # Insert ksu_apk_read() right after the opening #include block (first 60 lines only).
           helper = (
               "#include <linux/uaccess.h>\n"
               "static ssize_t ksu_apk_read(struct file *fp, void *buf, size_t count, loff_t *pos)\n"
@@ -285,14 +282,18 @@ jobs:
               "\treturn ret;\n"
               "}\n\n"
           )
-          m_inc = list(re.finditer(r'(?m)^#include\s+[<"][^>"]+[>"]\s*$', t))
-          assert m_inc, "No #include found in apk_sign.c"
-          ins_pos = m_inc[-1].end()
-          t = t[:ins_pos] + "\n\n" + helper + t[ins_pos:]
+          top_lines = t.splitlines(True)
+          last_inc_idx = -1
+          for idx, ln in enumerate(top_lines[:60]):
+              if ln.lstrip().startswith("#include"):
+                  last_inc_idx = idx
+          assert last_inc_idx >= 0, "No top #include found in apk_sign.c"
+          top_lines.insert(last_inc_idx + 1, "\n" + helper)
+          t = "".join(top_lines)
 
           t, n_kr = re.subn(r'\bkernel_read\s*\(', 'ksu_apk_read(', t)
           assert n_kr >= 2, f"Expected >=2 kernel_read() calls in apk_sign.c, got {n_kr}"
-          print(f"OK: replaced {n_kr} kernel_read() calls with ksu_apk_read() (set_fs + vfs_read)")
+          print(f"OK: inserted ksu_apk_read after line {last_inc_idx + 1}, replaced {n_kr} kernel_read() calls")
 
           old_read = "\t\tif (ksu_apk_read(fp, eocd_buffer, search_size, &pos) != search_size) {\n\t\t\tkvfree(eocd_buffer);\n\t\t\tgoto clean;\n\t\t}"
           new_read = (
