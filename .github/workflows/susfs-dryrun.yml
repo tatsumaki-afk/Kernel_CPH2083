@@ -1,0 +1,42 @@
+name: SuSFS 4.9 Dry-Run (CPH2083)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  dryrun:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout kernel source
+        uses: actions/checkout@v4
+        with:
+          repository: tatsumaki-afk/Kernel_CPH2083
+          ref: android-9
+          fetch-depth: 1
+
+      - name: Clone susfs4ksu (kernel-4.9) & dry-run
+        run: |
+          echo "=== SETUP KSU-NEXT LEGACY ==="
+          curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh" | bash -s legacy
+
+          echo "=== CLONE SUSFS4KSU kernel-4.9 ==="
+          git clone --depth=1 https://gitlab.com/simonpunk/susfs4ksu.git -b kernel-4.9 "$HOME/susfs4ksu" || \
+            { echo "FAIL: branch kernel-4.9 tidak ditemukan"; exit 1; }
+          ls -la "$HOME/susfs4ksu"
+          ls -la "$HOME/susfs4ksu/kernel_patches"
+
+          echo "=== CHECK KERNEL PATCH (DRY-RUN) ==="
+          for p in "$HOME/susfs4ksu/kernel_patches/"*.patch; do
+            echo "--- Checking: $(basename "$p") ---"
+            patch -p1 --dry-run --forward < "$p" || true
+          done
+
+          echo "=== CHECK KSU PATCH (DRY-RUN) ==="
+          if [ -d "$HOME/susfs4ksu/kernel_patches/KernelSU" ]; then
+            ls -la "$HOME/susfs4ksu/kernel_patches/KernelSU"
+            for p in "$HOME/susfs4ksu/kernel_patches/KernelSU/"*.patch; do
+              [ -f "$p" ] || continue
+              echo "--- Checking KSU: $(basename "$p") ---"
+              (cd KernelSU-Next && patch -p1 --dry-run --forward < "$p") || true
+            done
+          fi
