@@ -576,7 +576,7 @@ jobs:
           # 1. fs/namespace.c Hunk #1 (shifted by VENDOR_EDIT)
           p = "fs/namespace.c"
           t = open(p, "r").read()
-          if "susfs_mnt_id_ida" not in t:
+          if "static DEFINE_IDA(susfs_mnt_id_ida);" not in t:
               inc_anchor = '#include "internal.h"\n'
               inc_block = (
                   '#if defined(CONFIG_KSU_SUSFS_SUS_MOUNT) || defined(CONFIG_KSU_SUSFS_TRY_UMOUNT)\n'
@@ -615,6 +615,8 @@ jobs:
               t = t.replace(var_anchor, var_block + var_anchor, 1)
               open(p, "w").write(t)
               print("OK: fixed fs/namespace.c Hunk #1")
+          else:
+              print("INFO: fs/namespace.c Hunk #1 already present")
 
           # 2. fs/proc/task_mmu.c Hunk #1 (shifted by CONFIG_PROCESS_RECLAIM)
           p = "fs/proc/task_mmu.c"
@@ -630,14 +632,17 @@ jobs:
               t = t.replace(anchor, block + anchor, 1)
               open(p, "w").write(t)
               print("OK: fixed fs/proc/task_mmu.c Hunk #1")
+          else:
+              print("INFO: fs/proc/task_mmu.c Hunk #1 already present")
 
           # 3. fs/readdir.c Hunk #2 & #3 (4.9.117 has no verify_dirent_name)
           p = "fs/readdir.c"
           t = open(p, "r").read()
-          if "susfs_sus_ino_for_filldir64" not in t:
-              for fn_name in ("filldir", "filldir64"):
-                  m = re.search(rf'(static\s+int\s+{fn_name}\s*\([^)]*\)\s*\{{.*?\n\tbuf->error\s*=\s*-EINVAL;)', t, flags=re.S)
-                  assert m, f"anchor not found in {fn_name} of fs/readdir.c"
+          patched_rd = 0
+          for fn_name in ("filldir", "filldir64"):
+              m = re.search(rf'(static\s+int\s+{fn_name}\s*\([^)]*\)\s*\{{.*?\n\tbuf->error\s*=\s*-EINVAL;)', t, flags=re.S)
+              assert m, f"anchor not found in {fn_name} of fs/readdir.c"
+              if "susfs_sus_ino_for_filldir64" not in m.group(0):
                   sig = m.group(0).split("{", 1)[0]
                   ino_var = "d_ino" if re.search(r'\bd_ino\b', sig) else "ino"
                   hook = (
@@ -649,7 +654,11 @@ jobs:
                   )
                   pos = m.end() - len("\n\tbuf->error = -EINVAL;")
                   t = t[:pos] + hook + t[pos:]
+                  patched_rd += 1
                   print(f"OK: fixed fs/readdir.c {fn_name} (using {ino_var})")
+              else:
+                  print(f"INFO: fs/readdir.c {fn_name} already patched")
+          if patched_rd:
               open(p, "w").write(t)
 
           # 4. kernel/sys.c Hunk #1 (newuname spoof)
@@ -701,14 +710,31 @@ jobs:
           fi
 
           (cd KernelSU-Next && patch -p1 --forward < "$HOME/ksu_action/patches/susfs/10_enable_susfs_for_ksu-legacy.patch") || true
+          rm -f KernelSU-Next/kernel/core/init.c.rej
+
+          python3 - << 'EOF'
+          p = "KernelSU-Next/kernel/core/init.c"
+          t = open(p, "r").read()
+          if "linux/susfs.h" not in t:
+              anchor = "extern void __init ksu_lsm_hook_init(void);"
+              assert anchor in t, "ksu_lsm_hook_init anchor not found in core/init.c"
+              inc = (
+                  "#ifdef CONFIG_KSU_SUSFS\n"
+                  "#include <linux/susfs.h>\n"
+                  "#endif\n\n"
+              )
+              t = t.replace(anchor, inc + anchor, 1)
+              open(p, "w").write(t)
+              print("OK: fixed KernelSU-Next/kernel/core/init.c Hunk #1")
+          else:
+              print("INFO: KernelSU-Next/kernel/core/init.c Hunk #1 already present")
+          EOF
+
           if find KernelSU-Next -name "*.rej" | grep -q .; then
             for r in $(find KernelSU-Next -name "*.rej" | sort); do
-              echo "=== KSU REJECT: $r ==="
+              echo "=== UNEXPECTED KSU REJECT: $r ==="
               cat "$r"
             done
-            echo "=== CONTEXT: KernelSU-Next/kernel/core/init.c (1-50) ==="
-            nl -ba KernelSU-Next/kernel/core/init.c | sed -n '1,50p'
-            echo "ERROR: KSU patch had rejects above — stopping so we can fix exact hunks."
             exit 1
           fi
           echo "OK: SuSFS v1.5.5 kernel + KSU patches applied cleanly!"
