@@ -896,9 +896,6 @@ jobs:
               write /sys/block/mmcblk0/queue/add_random 0
               write /sys/block/zram0/queue/iostats 0
               write /sys/block/zram0/queue/add_random 0
-              write /sys/block/dm-0/queue/read_ahead_kb 256
-              write /sys/block/dm-1/queue/read_ahead_kb 256
-              write /sys/block/dm-2/queue/read_ahead_kb 256
 
               # Network
               write /proc/sys/net/core/default_qdisc fq
@@ -935,22 +932,38 @@ jobs:
 
           # Install /system/etc/init/init.tatsumaki.rc safely on mmcblk0p37 (ZERO touch /vendor)
           SYS_DEV="/dev/block/mmcblk0p37";
+          SYS_LINK="/dev/block/platform/bootdevice/by-name/system";
           MNT="/tmp/tatsumaki_sys";
           mkdir -p "$MNT";
           umount "$MNT" 2>/dev/null || true;
-          mount -o rw "$SYS_DEV" "$MNT" 2>/dev/null || mount -t ext4 -o rw "$SYS_DEV" "$MNT" 2>/dev/null || true;
-          if grep -q "$SYS_DEV $MNT" /proc/mounts && [ -d "$MNT/system/etc/init" ]; then
-            cp -f "$home/init.tatsumaki.rc" "$MNT/system/etc/init/init.tatsumaki.rc";
-            chmod 0644 "$MNT/system/etc/init/init.tatsumaki.rc";
-            chcon u:object_r:system_file:s0 "$MNT/system/etc/init/init.tatsumaki.rc" 2>/dev/null || true;
+          umount /system_root 2>/dev/null || true;
+          umount /system 2>/dev/null || true;
+
+          MERR="";
+          if ! grep -q " $MNT " /proc/mounts; then
+            MERR="$(mount -t ext4 -o rw "$SYS_DEV" "$MNT" 2>&1)" || \
+            MERR="$(mount -t ext4 -o rw "$SYS_LINK" "$MNT" 2>&1)" || \
+            MERR="$(mount -o rw "$SYS_DEV" "$MNT" 2>&1)" || true;
+          fi;
+
+          DST="";
+          if grep -q " $MNT " /proc/mounts; then
+            [ -d "$MNT/system/etc/init" ] && DST="$MNT/system/etc/init/init.tatsumaki.rc";
+            [ -z "$DST" ] && [ -d "$MNT/etc/init" ] && DST="$MNT/etc/init/init.tatsumaki.rc";
+          fi;
+
+          if [ -n "$DST" ]; then
+            cp -f "$home/init.tatsumaki.rc" "$DST";
+            chmod 0644 "$DST";
+            chcon u:object_r:system_file:s0 "$DST" 2>/dev/null || true;
             sync;
-            if [ -s "$MNT/system/etc/init/init.tatsumaki.rc" ]; then
-              ui_print "OK: Installed $MNT/system/etc/init/init.tatsumaki.rc";
+            if [ -s "$DST" ]; then
+              ui_print "OK: Installed $DST";
             else
-              ui_print "WARN: init.tatsumaki.rc copy verification failed";
+              ui_print "WARN: copy verification failed for $DST";
             fi;
           else
-            ui_print "WARN: failed to mount $SYS_DEV rw at $MNT, skipped init.tatsumaki.rc";
+            ui_print "WARN: skipped init.tatsumaki.rc (err: ${MERR:-dir not found})";
           fi;
           umount "$MNT" 2>/dev/null || true;
           rmdir "$MNT" 2>/dev/null || true;
