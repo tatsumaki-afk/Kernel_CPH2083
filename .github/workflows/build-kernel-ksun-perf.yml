@@ -560,6 +560,11 @@ jobs:
 
       - name: Integrate SuSFS v1.5.5
         run: |
+          if [ ! -f include/linux/bits.h ]; then
+            printf '#ifndef __LINUX_BITS_H\n#define __LINUX_BITS_H\n#include <linux/bitops.h>\n#endif\n' > include/linux/bits.h
+            echo "OK: shimmed include/linux/bits.h -> linux/bitops.h for 4.9"
+          fi
+
           rm -rf "$HOME/susfs4ksu" "$HOME/ksu_action"
           git clone --depth=1 https://gitlab.com/simonpunk/susfs4ksu.git -b kernel-4.9 "$HOME/susfs4ksu"
           git clone --depth=1 https://github.com/xiaoleGun/KernelSU_Action.git "$HOME/ksu_action"
