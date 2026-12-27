@@ -9,35 +9,23 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        fork:
-          - resukisu
-          - rksu
-          - bakasu
-          - sukisu-nova
-
+        fork: [sukisu-builtin, rksu, bakasu]
     steps:
       - name: Checkout kernel source
         uses: actions/checkout@v4
         with:
-          repository: tatsumaki-afk/Kernel_CPH2083
           ref: android-9
-          fetch-depth: 1
 
       - name: Install minimal dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            bc bison build-essential curl flex git \
-            libssl-dev libelf-dev libncurses5-dev python3
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bc bison build-essential curl flex git libssl-dev python3
 
       - name: Download stock Clang 4691093 + GCC 4.9
         run: |
           mkdir -p "$HOME/toolchain/clang" "$HOME/toolchain/gcc64"
-          curl -sL "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/android-9.0.0_r48/clang-4691093.tar.gz" \
-            | tar -xz -C "$HOME/toolchain/clang"
-          git clone --depth=1 -b android-9.0.0_r48 \
-            "https://android.googlesource.com/platform/prebuilts/gcc/linux-x86/aarch64/aarch64-linux-android-4.9" \
-            "$HOME/toolchain/gcc64"
+          curl -sSL "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/android-9.0.0_r48/clang-4691093.tar.gz" | tar -xz -C "$HOME/toolchain/clang"
+          git clone --depth=1 -b android-9.0.0_r48 "https://android.googlesource.com/platform/prebuilts/gcc/linux-x86/aarch64/aarch64-linux-android-4.9" "$HOME/toolchain/gcc64"
 
       - name: Probe ${{ matrix.fork }} integration & Kconfig
         run: |
@@ -63,23 +51,64 @@ jobs:
             printf '#ifndef __LINUX_BITS_H\n#define __LINUX_BITS_H\n#include <linux/bitops.h>\n#endif\n' > include/linux/bits.h
           fi
 
+          try_setup() {
+            local url="$1"
+            local ref="${2:-}"
+            local code
+            code=$(curl -sSL -o /tmp/setup.sh -w "%{http_code}" "$url" || echo "ERR")
+            echo "TRY $url (ref=${ref:-default}) -> HTTP $code"
+            if [ "$code" != "200" ]; then
+              head -n 5 /tmp/setup.sh || true
+              return 1
+            fi
+            if head -n 2 /tmp/setup.sh | grep -q "<?xml"; then
+              echo "XML_RESPONSE:"
+              head -n 10 /tmp/setup.sh || true
+              return 1
+            fi
+            if [ -n "$ref" ]; then
+              bash /tmp/setup.sh "$ref"
+            else
+              bash /tmp/setup.sh
+            fi
+          }
+
           echo "=== SETUP: $FORK ==="
           SETUP_OK=0
           case "$FORK" in
-            resukisu)
-              curl -LSs "https://raw.githubusercontent.com/ReSukiSU/ReSukiSU/main/kernel/setup.sh" | bash && SETUP_OK=1
+            sukisu-builtin)
+              if try_setup "https://raw.githubusercontent.com/SukiSU-Nova/SukiSU-Nova/main/kernel/setup.sh" "builtin"; then
+                SETUP_OK=1
+              elif try_setup "https://git.zako.shirkneko.top:20004/shirkneko/SukiSU/raw/branch/main/kernel/setup.sh" "builtin"; then
+                SETUP_OK=1
+              fi
               ;;
             rksu)
-              curl -LSs "https://raw.githubusercontent.com/rsuntk/KernelSU/main/kernel/setup.sh" | bash -s susfs-rksu-master && SETUP_OK=1
+              if try_setup "https://raw.githubusercontent.com/rksuorg/KernelSU/main/kernel/setup.sh" "susfs-rksu-master"; then
+                SETUP_OK=1
+              elif try_setup "https://raw.githubusercontent.com/rksuorg/KernelSU/main/kernel/setup.sh" "main"; then
+                SETUP_OK=1
+              elif try_setup "https://raw.githubusercontent.com/rsuntk/KernelSU/main/kernel/setup.sh" "susfs-rksu-master"; then
+                SETUP_OK=1
+              elif git clone --depth=1 "https://github.com/rksuorg/KernelSU.git" KernelSU; then
+                echo "CLONED rksuorg/KernelSU directly"
+                bash KernelSU/kernel/setup.sh main && SETUP_OK=1
+              fi
               ;;
             bakasu)
-              curl -LSs "https://raw.githubusercontent.com/Baka-SU/BakaSU/main/kernel/setup.sh" | bash -s main && SETUP_OK=1
-              ;;
-            sukisu-nova)
-              if curl -LSsf "https://raw.githubusercontent.com/SukiSU-Nova/SukiSU-Nova/main/kernel/setup.sh" | bash -s main; then
+              if try_setup "https://raw.githubusercontent.com/Baka-SU/BakaSU/main/kernel/setup.sh" ""; then
                 SETUP_OK=1
-              elif curl -LSsf "https://git.zako.shirkneko.top:20004/shirkneko/SukiSU/raw/branch/main/kernel/setup.sh" | bash -s main; then
-                SETUP_OK=1
+              elif git clone --depth=1 "https://github.com/Baka-SU/BakaSU.git" BakaSU_tmp; then
+                echo "CLONED Baka-SU/BakaSU directly"
+                (cd BakaSU_tmp && git log -n 1 --oneline && ls -la kernel/)
+                if [ -f BakaSU_tmp/kernel/setup.sh ]; then
+                  head -n 20 BakaSU_tmp/kernel/setup.sh
+                  mv BakaSU_tmp BakaSU
+                  ln -sfn ../BakaSU/kernel drivers/kernelsu
+                  grep -q "kernelsu" drivers/Makefile || echo 'obj-$(CONFIG_KSU) += kernelsu/' >> drivers/Makefile
+                  grep -q "kernelsu" drivers/Kconfig || sed -i '$i source "drivers/kernelsu/Kconfig"' drivers/Kconfig
+                  SETUP_OK=1
+                fi
               fi
               ;;
           esac
@@ -116,7 +145,7 @@ jobs:
           export ARCH=arm64
           export SUBARCH=arm64
           make O=out ARCH=arm64 CC=clang CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-android- stock_19451_defconfig >/dev/null
-          scripts/config --file out/.config --enable CONFIG_KSU --disable CONFIG_KSU_DEBUG --enable CONFIG_KSU_SUSFS || true
+          scripts/config --file out/.config --enable CONFIG_KSU --disable CONFIG_KSU_DEBUG --enable CONFIG_KSU_SUSFS --disable CONFIG_KPM || true
           make O=out ARCH=arm64 CC=clang CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-android- olddefconfig >/dev/null
-          grep -E "^CONFIG_KSU|^# CONFIG_KSU|^CONFIG_KPM" out/.config || true
+          grep -E "^CONFIG_KSU|^# CONFIG_KSU|^CONFIG_KPM|^# CONFIG_KPM" out/.config || true
           echo "=== DONE: $FORK ==="
