@@ -217,7 +217,7 @@ jobs:
           print("OK! touchpanel_common_driver.c DT2W resume fix applied")
           EOF
 
-      - name: Integrate KernelSU-Next (legacy + 4.9 compat + global kernel_read/write fix + seccomp bypass)
+      - name: Integrate KernelSU-Next (legacy + 4.9 compat + safe kernel_read/write + seccomp bypass)
         run: |
           if [ ! -f include/linux/overflow.h ]; then
             cat > include/linux/overflow.h << 'EOF'
@@ -264,9 +264,9 @@ jobs:
           EOF
 
           # GLOBAL FIX FOR LINUX 4.9:
-          # Linux 4.9 kernel_read(file, offset, addr, count) and kernel_write(file, buf, count, pos)
-          # have DIFFERENT signatures than 4.14+ kernel_read(file, buf, count, &pos) / kernel_write(file, buf, count, &pos).
-          # Replace ALL kernel_read( and kernel_write( inside KernelSU-Next/kernel/ with vfs_read/vfs_write wrappers.
+          # Replace ALL kernel_read( and kernel_write( inside KernelSU-Next/kernel/,
+          # and also route direct vfs_read/vfs_write inside kernel_compat.c through safe wrappers
+          # that guarantee a non-NULL loff_t *pos (preventing NULL ppos crash in rw_verify_area).
           python3 - << 'EOF'
           import os, re
 
@@ -281,7 +281,12 @@ jobs:
                   txt = open(fp, "r", errors="replace").read()
                   new_txt, nr = re.subn(r'\bkernel_read\s*\(', 'ksu_49_kernel_read(', txt)
                   new_txt, nw = re.subn(r'\bkernel_write\s*\(', 'ksu_49_kernel_write(', new_txt)
-                  if nr or nw:
+                  if "kernel_compat" in fn:
+                      new_txt, vr = re.subn(r'\bvfs_read\s*\(', 'ksu_49_kernel_read(', new_txt)
+                      new_txt, vw = re.subn(r'\bvfs_write\s*\(', 'ksu_49_kernel_write(', new_txt)
+                      if vr or vw:
+                          print(f"OK: {fp}: redirected vfs_read={vr}, vfs_write={vw} -> safe wrappers")
+                  if nr or nw or new_txt != txt:
                       open(fp, "w").write(new_txt)
                       print(f"OK: {fp}: kernel_read={nr}, kernel_write={nw}")
                       total_r += nr
@@ -297,6 +302,7 @@ jobs:
           #include <linux/version.h>
           #include <linux/types.h>
           #include <linux/fs.h>
+          #include <linux/err.h>
           #include <linux/uaccess.h>
           #ifndef struct_size
           #define struct_size(p, member, count) \
@@ -339,20 +345,38 @@ jobs:
           #if LINUX_VERSION_CODE < KERNEL_VERSION(4, 14, 0)
           static inline ssize_t ksu_49_kernel_read(struct file *fp, void *buf, size_t count, loff_t *pos)
           {
-              mm_segment_t old_fs = get_fs();
+              mm_segment_t old_fs;
+              loff_t local_pos;
               ssize_t ret;
+              if (!fp || IS_ERR(fp) || !buf)
+                  return -EINVAL;
+              local_pos = pos ? *pos : fp->f_pos;
+              old_fs = get_fs();
               set_fs(KERNEL_DS);
-              ret = vfs_read(fp, (__force char __user *)buf, count, pos);
+              ret = vfs_read(fp, (__force char __user *)buf, count, &local_pos);
               set_fs(old_fs);
+              if (pos)
+                  *pos = local_pos;
+              else
+                  fp->f_pos = local_pos;
               return ret;
           }
           static inline ssize_t ksu_49_kernel_write(struct file *fp, const void *buf, size_t count, loff_t *pos)
           {
-              mm_segment_t old_fs = get_fs();
+              mm_segment_t old_fs;
+              loff_t local_pos;
               ssize_t ret;
+              if (!fp || IS_ERR(fp) || !buf)
+                  return -EINVAL;
+              local_pos = pos ? *pos : fp->f_pos;
+              old_fs = get_fs();
               set_fs(KERNEL_DS);
-              ret = vfs_write(fp, (__force const char __user *)buf, count, pos);
+              ret = vfs_write(fp, (__force const char __user *)buf, count, &local_pos);
               set_fs(old_fs);
+              if (pos)
+                  *pos = local_pos;
+              else
+                  fp->f_pos = local_pos;
               return ret;
           }
           #else
