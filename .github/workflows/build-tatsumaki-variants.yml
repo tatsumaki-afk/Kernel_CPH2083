@@ -1,0 +1,1106 @@
+name: Build Tatsumaki Variants (CPH2083)
+
+on:
+  workflow_dispatch:
+    inputs:
+      variant:
+        description: "Pilih varian yang mau di-build"
+        required: true
+        type: choice
+        default: all
+        options:
+          - all
+          - vanilla
+          - ksu-next-susfs
+          - bakasu-susfs
+          - sukisu-nova-susfs
+          - rksu
+
+jobs:
+  setup:
+    runs-on: ubuntu-22.04
+    outputs:
+      matrix: ${{ steps.set.outputs.matrix }}
+    steps:
+      - id: set
+        run: |
+          VARIANT="${{ github.event.inputs.variant }}"
+          if [ "$VARIANT" = "all" ]; then
+            echo 'matrix={"variant":["vanilla","ksu-next-susfs","bakasu-susfs","sukisu-nova-susfs","rksu"]}' >> "$GITHUB_OUTPUT"
+          else
+            echo "matrix={\"variant\":[\"$VARIANT\"]}" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: setup
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.setup.outputs.matrix) }}
+    steps:
+      - name: Checkout kernel source
+        uses: actions/checkout@v4
+        with:
+          ref: android-9
+
+      - name: Set variant metadata
+        id: meta
+        run: |
+          case "${{ matrix.variant }}" in
+            vanilla)
+              echo "zip_name=Tatsumaki-Vanilla-CPH2083" >> "$GITHUB_OUTPUT"
+              ;;
+            ksu-next-susfs)
+              echo "zip_name=Tatsumaki-KSU-Next-SUSFS-CPH2083" >> "$GITHUB_OUTPUT"
+              ;;
+            bakasu-susfs)
+              echo "zip_name=Tatsumaki-BakaSU-SUSFS-CPH2083" >> "$GITHUB_OUTPUT"
+              ;;
+            sukisu-nova-susfs)
+              echo "zip_name=Tatsumaki-SukiSU-Nova-SUSFS-CPH2083" >> "$GITHUB_OUTPUT"
+              ;;
+            rksu)
+              echo "zip_name=Tatsumaki-RKSU-CPH2083" >> "$GITHUB_OUTPUT"
+              ;;
+          esac
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential ccache curl flex git \
+            libssl-dev libelf-dev libncurses5 libncurses5-dev libtinfo5 lz4 \
+            python3 python2 unzip zip zlib1g-dev cpio
+
+      - name: Download exact stock toolchain (Clang 4691093 + GCC 4.9)
+        run: |
+          mkdir -p "$HOME/toolchain/clang" "$HOME/toolchain/gcc64"
+          curl -sL "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/android-9.0.0_r48/clang-4691093.tar.gz" \
+            | tar -xz -C "$HOME/toolchain/clang"
+          git clone --depth=1 -b android-9.0.0_r48 \
+            "https://android.googlesource.com/platform/prebuilts/gcc/linux-x86/aarch64/aarch64-linux-android-4.9" \
+            "$HOME/toolchain/gcc64"
+          "$HOME/toolchain/clang/bin/clang" --version | head -n 2
+          "$HOME/toolchain/gcc64/bin/aarch64-linux-android-gcc" --version | head -n 1
+
+      - name: Verify stock-module compat flags in kernel/module.c
+        run: |
+          python3 - << 'EOF'
+          p = "kernel/module.c"
+          t = open(p, "r").read()
+          assert "flags |= MODULE_INIT_IGNORE_MODVERSIONS;" in t, "Missing IGNORE_MODVERSIONS"
+          assert "flags |= MODULE_INIT_IGNORE_VERMAGIC;" in t, "Missing IGNORE_VERMAGIC"
+          print("OK: confirmed IGNORE_MODVERSIONS + IGNORE_VERMAGIC in kernel/module.c")
+          EOF
+
+      - name: Patch missing nt36525b_huaxianB LCM and filter CONFIG_CUSTOM_KERNEL_LCM
+        run: |
+          python3 - << 'EOF'
+          import os, re, shutil, glob
+
+          lcm_dir = "drivers/misc/mediatek/lcm"
+          target = "nt36525b_huaxianB_hdp_dsi_vdo"
+          target_path = os.path.join(lcm_dir, target)
+          fallback_src = os.path.join(lcm_dir, "nt36525b_huaxian_hdp_dsi_vdo")
+
+          if not os.path.isdir(target_path):
+              case_match = None
+              for d in os.listdir(lcm_dir):
+                  if d.lower() == target.lower() and os.path.isdir(os.path.join(lcm_dir, d)):
+                      case_match = os.path.join(lcm_dir, d)
+                      break
+              if case_match:
+                  shutil.copytree(case_match, target_path)
+                  for f in glob.glob(os.path.join(target_path, "*")):
+                      if os.path.isfile(f):
+                          txt = open(f, "r", errors="replace").read()
+                          txt = txt.replace(os.path.basename(case_match), target)
+                          open(f, "w").write(txt)
+              elif os.path.isdir(fallback_src):
+                  shutil.copytree(fallback_src, target_path)
+                  for fn in os.listdir(target_path):
+                      old_f = os.path.join(target_path, fn)
+                      if not os.path.isfile(old_f):
+                          continue
+                      txt = open(old_f, "r", errors="replace").read()
+                      txt = txt.replace("nt36525b_huaxian_hdp_dsi_vdo", target)
+                      new_fn = fn.replace("nt36525b_huaxian_hdp_dsi_vdo", target)
+                      new_f = os.path.join(target_path, new_fn)
+                      open(new_f, "w").write(txt)
+                      if new_f != old_f:
+                          os.remove(old_f)
+
+          for lst in [
+              os.path.join(lcm_dir, "mt65xx_lcm_list.c"),
+              os.path.join(lcm_dir, "mt65xx_lcm_list.h"),
+              os.path.join(lcm_dir, "inc/lcm_drv.h"),
+          ]:
+              if not os.path.isfile(lst):
+                  continue
+              txt = open(lst, "r", errors="replace").read()
+              if target in txt:
+                  continue
+              if "nt36525b_huaxian_hdp_dsi_vdo" in txt:
+                  new_lines = []
+                  for line in txt.splitlines(True):
+                      new_lines.append(line)
+                      if "nt36525b_huaxian_hdp_dsi_vdo" in line:
+                          new_lines.append(line.replace("nt36525b_huaxian_hdp_dsi_vdo", target))
+                  open(lst, "w").write("".join(new_lines))
+
+          defcfg = "arch/arm64/configs/stock_19451_defconfig"
+          txt = open(defcfg, "r").read()
+          def filt(m):
+              panels = m.group(1).split()
+              kept = [p for p in panels if os.path.isfile(os.path.join(lcm_dir, p, "Makefile"))]
+              dropped = [p for p in panels if p not in kept]
+              print("LCM kept   :", " ".join(kept))
+              print("LCM dropped:", " ".join(dropped))
+              return f'CONFIG_CUSTOM_KERNEL_LCM="{" ".join(kept)}"'
+          txt2 = re.sub(r'CONFIG_CUSTOM_KERNEL_LCM="([^"]*)"', filt, txt)
+          open(defcfg, "w").write(txt2)
+          EOF
+
+      - name: Patch touch.c, nvt fw size (118992), and DT2W resume fix
+        run: |
+          python3 - << 'EOF'
+          import os, re
+
+          fw_h = "drivers/input/touchscreen/FW_19451_NT36525B_HUAXIANB.h"
+          assert os.path.isfile(fw_h), f"File belum di-upload: {fw_h}"
+
+          p = "drivers/input/touchscreen/touch.c"
+          txt = open(p, "r").read()
+
+          old_inc = '#include "touch.h"\n'
+          new_inc = '#include "touch.h"\n#include "FW_19451_NT36525B_HUAXIANB.h"\n'
+          assert old_inc in txt, "old_inc tidak ditemukan"
+          txt = txt.replace(old_inc, new_inc, 1)
+
+          old_enum = "    nt36525b_hlt,\n"
+          new_enum = "    nt36525b_hlt,\n    nt36525b_huaxian,\n    nt36525b_huaxianb,\n"
+          assert old_enum in txt, "old_enum tidak ditemukan"
+          txt = txt.replace(old_enum, new_enum, 1)
+
+          old_match = '    if (strstr(saved_command_line, "nt36525b_hdp_dsi_vdo_hlt_al2350")) {\n'
+          new_match = (
+              '    if (strstr(saved_command_line, "nt36525b_huaxianB_hdp_dsi_vdo")) {\n'
+              '        g_tp_dev_vendor = TP_HLT;\n'
+              '        tp_used_index = nt36525b_huaxianb;\n'
+              '        return NT36525B;\n'
+              '    }\n\n'
+              '    if (strstr(saved_command_line, "nt36525b_huaxian_hdp_dsi_vdo")) {\n'
+              '        g_tp_dev_vendor = TP_HLT;\n'
+              '        tp_used_index = nt36525b_huaxian;\n'
+              '        return NT36525B;\n'
+              '    }\n\n'
+              + old_match
+          )
+          assert old_match in txt, "old_match tidak ditemukan"
+          txt = txt.replace(old_match, new_match, 1)
+
+          old_vendor = '    vendor = GET_TP_DEV_NAME(panel_data->tp_type);\n'
+          new_vendor = (
+              '    vendor = GET_TP_DEV_NAME(panel_data->tp_type);\n'
+              '    if (tp_used_index == nt36525b_huaxianb) {\n'
+              '        vendor = "HUAXIANB";\n'
+              '        if (!panel_data->chip_name)\n'
+              '            panel_data->chip_name = "NF_NT36525B";\n'
+              '    } else if (tp_used_index == nt36525b_huaxian) {\n'
+              '        vendor = "HUAXIAN";\n'
+              '        if (!panel_data->chip_name)\n'
+              '            panel_data->chip_name = "NF_NT36525B";\n'
+              '    }\n'
+          )
+          assert old_vendor in txt, "old_vendor tidak ditemukan"
+          txt = txt.replace(old_vendor, new_vendor, 1)
+
+          old_fw = '    }else {\n        panel_data->firmware_headfile.firmware_data = NULL;\n'
+          new_fw = (
+              '    } else if (tp_used_index == nt36525b_huaxianb) {\n'
+              '        memcpy(panel_data->manufacture_info.version, "FA206BH", 7);\n'
+              '        panel_data->firmware_headfile.firmware_data = FW_19451_NT36525B_HUAXIANB;\n'
+              '        panel_data->firmware_headfile.firmware_size = sizeof(FW_19451_NT36525B_HUAXIANB);\n'
+              '    } else if (tp_used_index == nt36525b_huaxian) {\n'
+              '        memcpy(panel_data->manufacture_info.version, "FA206HX", 7);\n'
+              '        panel_data->firmware_headfile.firmware_data = FW_19451_NT36525B_HUAXIANB;\n'
+              '        panel_data->firmware_headfile.firmware_size = sizeof(FW_19451_NT36525B_HUAXIANB);\n'
+              + old_fw
+          )
+          assert old_fw in txt, "old_fw tidak ditemukan"
+          txt = txt.replace(old_fw, new_fw, 1)
+
+          open(p, "w").write(txt)
+          print("OK! touch.c patched cleanly")
+
+          nvt_c = "drivers/input/touchscreen/oppo_touchscreen/Novatek/NT36525B_noflash/nvt_drivers_nt36525b_noflash.c"
+          ntxt = open(nvt_c, "r", errors="replace").read()
+          lines = ntxt.splitlines(True)
+          patched_nvt = False
+          for i, ln in enumerate(lines):
+              if "fw file size not match" in ln:
+                  for j in range(i - 1, max(-1, i - 6), -1):
+                      if re.search(r'\bif\s*\(.*size.*\)', lines[j]):
+                          old_cond = lines[j]
+                          lines[j] = re.sub(
+                              r'if\s*\((.*)\)',
+                              r'if ((\1) && 0) /* allow 118992 stock HUAXIANB fw */',
+                              lines[j],
+                              count=1
+                          )
+                          print(f"PATCHED nvt line {j+1}:\n  OLD: {old_cond.rstrip()}\n  NEW: {lines[j].rstrip()}")
+                          patched_nvt = True
+                          break
+          if patched_nvt:
+              open(nvt_c, "w").write("".join(lines))
+              print("OK! nvt_drivers_nt36525b_noflash.c size check bypassed")
+          else:
+              raise RuntimeError("Gagal menemukan pola if(...size...) di nvt_drivers_nt36525b_noflash.c")
+
+          tp_common = "drivers/input/touchscreen/oppo_touchscreen/touchpanel_common_driver.c"
+          tctxt = open(tp_common, "r", errors="replace").read()
+          old_res = "if (!ts->lcd_trigger_load_tp_fw_support) {"
+          new_res = "if (!ts->lcd_trigger_load_tp_fw_support || ts->gesture_enable) { /* DT2W resume fix */"
+          assert tctxt.count(old_res) == 1, f"Jumlah match old_res tidak 1: {tctxt.count(old_res)}"
+          tctxt = tctxt.replace(old_res, new_res, 1)
+          open(tp_common, "w").write(tctxt)
+          print("OK! touchpanel_common_driver.c DT2W resume fix applied")
+          EOF
+
+      - name: Integrate root variant (${{ matrix.variant }})
+        if: matrix.variant != 'vanilla'
+        run: |
+          VARIANT="${{ matrix.variant }}"
+
+          if [ ! -f include/linux/overflow.h ]; then
+            cat > include/linux/overflow.h << 'EOF'
+          #ifndef __LINUX_OVERFLOW_H
+          #define __LINUX_OVERFLOW_H
+          #include <linux/compiler.h>
+          #include <linux/types.h>
+          #define check_add_overflow(a, b, d) __builtin_add_overflow(a, b, d)
+          #define check_sub_overflow(a, b, d) __builtin_sub_overflow(a, b, d)
+          #define check_mul_overflow(a, b, d) __builtin_mul_overflow(a, b, d)
+          #ifndef struct_size
+          #define struct_size(p, member, count) \
+              (sizeof(*(p)) + (size_t)(count) * sizeof(*(p)->member))
+          #endif
+          #endif
+          EOF
+            echo "OK: include/linux/overflow.h backported for 4.9"
+          fi
+
+          if [ ! -f include/linux/bits.h ]; then
+            printf '#ifndef __LINUX_BITS_H\n#define __LINUX_BITS_H\n#include <linux/bitops.h>\n#endif\n' > include/linux/bits.h
+            echo "OK: shimmed include/linux/bits.h -> linux/bitops.h for 4.9"
+          fi
+
+          mkdir -p include/linux/sched
+          for h in signal.h task.h task_stack.h types.h mm.h user.h jobctl.h; do
+            if [ ! -f "include/linux/sched/$h" ]; then
+              printf '#ifndef _SHIM_SCHED_%s\n#define _SHIM_SCHED_%s\n#include <linux/sched.h>\n#endif\n' \
+                "$(echo "$h" | tr 'a-z.' 'A-Z_')" "$(echo "$h" | tr 'a-z.' 'A-Z_')" \
+                > "include/linux/sched/$h"
+              echo "OK: shimmed include/linux/sched/$h"
+            fi
+          done
+
+          case "$VARIANT" in
+            ksu-next-susfs)
+              curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh" | bash -s legacy
+              KSU_DIR="KernelSU-Next"
+              ;;
+            bakasu-susfs)
+              curl -LSs "https://raw.githubusercontent.com/Baka-SU/BakaSU/main/kernel/setup.sh" | bash
+              KSU_DIR="KernelSU"
+              ;;
+            sukisu-nova-susfs)
+              curl -LSs "https://raw.githubusercontent.com/SukiSU-Nova/SukiSU-Nova/main/kernel/setup.sh" | bash -s builtin
+              KSU_DIR="KernelSU"
+              ;;
+            rksu)
+              curl -LSs "https://raw.githubusercontent.com/rksuorg/KernelSU/main/kernel/setup.sh" | bash -s main
+              KSU_DIR="KernelSU"
+              ;;
+          esac
+          echo "KSU_DIR=$KSU_DIR"
+
+          if [ "$VARIANT" = "ksu-next-susfs" ]; then
+            python3 - << 'EOF'
+          import re
+          p = "KernelSU-Next/kernel/manager/throne_tracker.c"
+          t = open(p, "r").read()
+          t2, n = re.subn(
+              r'(if\s*\([^)]*s_magic\s*!=\s*data_app_magic[^)]*\))',
+              r'if (0 /* bypass strict data_app_magic check for legacy */)',
+              t
+          )
+          assert n >= 1, "data_app_magic check not found in throne_tracker.c"
+          open(p, "w").write(t2)
+          print(f"OK: bypassed {n} data_app_magic check(s) in throne_tracker.c")
+          EOF
+          fi
+
+          KSU_DIR="$KSU_DIR" python3 - << 'EOF'
+          import os, re
+          root = os.path.join(os.environ["KSU_DIR"], "kernel")
+          total_r = 0
+          total_w = 0
+          for dirpath, _, filenames in os.walk(root):
+              for fn in filenames:
+                  if not fn.endswith((".c", ".h")) or fn == "ksu_49_compat.h":
+                      continue
+                  fp = os.path.join(dirpath, fn)
+                  txt = open(fp, "r", errors="replace").read()
+                  new_txt, nr = re.subn(r'\bkernel_read\s*\(', 'ksu_49_kernel_read(', txt)
+                  new_txt, nw = re.subn(r'\bkernel_write\s*\(', 'ksu_49_kernel_write(', new_txt)
+                  if nr or nw:
+                      open(fp, "w").write(new_txt)
+                      print(f"OK: {fp}: kernel_read={nr}, kernel_write={nw}")
+                      total_r += nr
+                      total_w += nw
+          print(f"TOTAL REPLACED: kernel_read={total_r}, kernel_write={total_w}")
+          EOF
+
+          cat > "$KSU_DIR/kernel/ksu_49_compat.h" << 'EOF'
+          /* SPDX-License-Identifier: GPL-2.0 */
+          #ifndef __KSU_49_COMPAT_H
+          #define __KSU_49_COMPAT_H
+          #include <linux/version.h>
+          #include <linux/types.h>
+          #include <linux/fs.h>
+          #include <linux/err.h>
+          #include <linux/uaccess.h>
+          #ifndef struct_size
+          #define struct_size(p, member, count) \
+              (sizeof(*(p)) + (size_t)(count) * sizeof(*(p)->member))
+          #endif
+          #if LINUX_VERSION_CODE < KERNEL_VERSION(4, 16, 0)
+          #include <linux/poll.h>
+          typedef unsigned int __poll_t;
+          #ifndef EPOLLIN
+          #define EPOLLIN      POLLIN
+          #endif
+          #ifndef EPOLLOUT
+          #define EPOLLOUT     POLLOUT
+          #endif
+          #ifndef EPOLLERR
+          #define EPOLLERR     POLLERR
+          #endif
+          #ifndef EPOLLHUP
+          #define EPOLLHUP     POLLHUP
+          #endif
+          #ifndef EPOLLRDNORM
+          #define EPOLLRDNORM  POLLRDNORM
+          #endif
+          #ifndef EPOLLWRNORM
+          #define EPOLLWRNORM  POLLWRNORM
+          #endif
+          #endif
+          #if LINUX_VERSION_CODE < KERNEL_VERSION(4, 12, 0)
+          #include <linux/slab.h>
+          #include <linux/vmalloc.h>
+          static inline void *kvmalloc_array(size_t n, size_t size, gfp_t flags)
+          {
+              size_t bytes;
+              if (n && size > ((size_t)-1) / n)
+                  return NULL;
+              bytes = n * size;
+              return kmalloc(bytes, flags) ?: vmalloc(bytes);
+          }
+          #endif
+          #if LINUX_VERSION_CODE < KERNEL_VERSION(4, 14, 0)
+          static inline ssize_t ksu_49_kernel_read(struct file *fp, void *buf, size_t count, loff_t *pos)
+          {
+              loff_t off;
+              int ret;
+              if (!fp || IS_ERR(fp) || !buf || (unsigned long)fp < TASK_SIZE || (unsigned long)buf < TASK_SIZE)
+                  return -EINVAL;
+              off = (pos && (unsigned long)pos >= TASK_SIZE) ? *pos : fp->f_pos;
+              ret = kernel_read(fp, off, (char *)buf, (unsigned long)count);
+              if (ret > 0) {
+                  off += ret;
+                  if (pos && (unsigned long)pos >= TASK_SIZE)
+                      *pos = off;
+                  else
+                      fp->f_pos = off;
+              }
+              return ret;
+          }
+          static inline ssize_t ksu_49_kernel_write(struct file *fp, const void *buf, size_t count, loff_t *pos)
+          {
+              loff_t off;
+              ssize_t ret;
+              if (!fp || IS_ERR(fp) || !buf || (unsigned long)fp < TASK_SIZE || (unsigned long)buf < TASK_SIZE)
+                  return -EINVAL;
+              off = (pos && (unsigned long)pos >= TASK_SIZE) ? *pos : fp->f_pos;
+              ret = kernel_write(fp, (const char *)buf, count, off);
+              if (ret > 0) {
+                  off += ret;
+                  if (pos && (unsigned long)pos >= TASK_SIZE)
+                      *pos = off;
+                  else
+                      fp->f_pos = off;
+              }
+              return ret;
+          }
+          #else
+          #define ksu_49_kernel_read  kernel_read
+          #define ksu_49_kernel_write kernel_write
+          #endif
+          #endif /* __KSU_49_COMPAT_H */
+          EOF
+
+          BUILD_MK="$KSU_DIR/kernel/Kbuild"
+          [ -f "$BUILD_MK" ] || BUILD_MK="$KSU_DIR/kernel/Makefile"
+          if ! grep -q "ksu_49_compat.h" "$BUILD_MK"; then
+            printf '\nccflags-y += -include $(srctree)/drivers/kernelsu/ksu_49_compat.h\n' >> "$BUILD_MK"
+            echo "OK: ksu_49_compat.h injected via $BUILD_MK"
+          fi
+
+          python3 - << 'EOF'
+          import re
+          ns = "fs/namespace.c"
+          nt = open(ns, "r").read()
+          if "int path_umount(" not in nt:
+              impl = (
+                  "\nstatic int can_umount(const struct path *path, int flags)\n"
+                  "{\n"
+                  "\tstruct mount *mnt = real_mount(path->mnt);\n\n"
+                  "\tif (flags & ~(MNT_FORCE | MNT_DETACH | MNT_EXPIRE | UMOUNT_NOFOLLOW))\n"
+                  "\t\treturn -EINVAL;\n"
+                  "\tif (!may_mount())\n"
+                  "\t\treturn -EPERM;\n"
+                  "\tif (path->dentry != path->mnt->mnt_root)\n"
+                  "\t\treturn -EINVAL;\n"
+                  "\tif (!check_mnt(mnt))\n"
+                  "\t\treturn -EINVAL;\n"
+                  "\tif (mnt->mnt.mnt_flags & MNT_LOCKED)\n"
+                  "\t\treturn -EINVAL;\n"
+                  "\tif (flags & MNT_FORCE && !capable(CAP_SYS_ADMIN))\n"
+                  "\t\treturn -EPERM;\n"
+                  "\treturn 0;\n"
+                  "}\n\n"
+                  "int path_umount(struct path *path, int flags)\n"
+                  "{\n"
+                  "\tstruct mount *mnt = real_mount(path->mnt);\n"
+                  "\tint ret;\n\n"
+                  "\tret = can_umount(path, flags);\n"
+                  "\tif (!ret)\n"
+                  "\t\tret = do_umount(mnt, flags);\n"
+                  "\tdput(path->dentry);\n"
+                  "\tmntput_no_expire(mnt);\n"
+                  "\treturn ret;\n"
+                  "}\n"
+              )
+              m = re.search(r'(?m)^SYSCALL_DEFINE2\s*\(\s*umount\b', nt)
+              assert m, "SYSCALL_DEFINE2(umount) not found in fs/namespace.c"
+              nt = nt[:m.start()] + impl + "\n" + nt[m.start():]
+              open(ns, "w").write(nt)
+              print("OK: pre-patched path_umount() into fs/namespace.c")
+
+          ih = "fs/internal.h"
+          it = open(ih, "r").read()
+          if "path_umount(" not in it:
+              it = it + "\nextern int path_umount(struct path *path, int flags);\n"
+              open(ih, "w").write(it)
+              print("OK: declared path_umount() in fs/internal.h")
+          EOF
+
+          python3 - << 'EOF'
+          import re
+          # 1. fs/exec.c
+          p = "fs/exec.c"
+          t = open(p, "r").read()
+          if "ksu_handle_execveat" not in t:
+              decl = (
+                  "#ifdef CONFIG_KSU\n"
+                  "__attribute__((hot))\n"
+                  "extern int ksu_handle_execveat(int *fd, struct filename **filename_ptr,\n"
+                  "\t\t\t       void *argv, void *envp, int *flags);\n"
+                  "#endif\n\n"
+              )
+              m = re.search(r'(?m)^int\s+do_execve\s*\(', t)
+              assert m, "do_execve not found in fs/exec.c"
+              t = t[:m.start()] + decl + t[m.start():]
+              m1 = re.search(r'(int\s+do_execve\s*\([^)]*\)\s*\{.*?return\s+do_execveat_common\s*\()', t, flags=re.S)
+              assert m1, "do_execve return not found"
+              hook1 = "#ifdef CONFIG_KSU\n\tksu_handle_execveat((int *)AT_FDCWD, &filename, &argv, &envp, 0);\n#endif\n\t"
+              t = t[:m1.end() - len("return do_execveat_common(")] + hook1 + t[m1.end() - len("return do_execveat_common("):]
+              m2 = re.search(r'(static\s+int\s+compat_do_execve\s*\([^)]*\)\s*\{.*?return\s+do_execveat_common\s*\()', t, flags=re.S)
+              assert m2, "compat_do_execve return not found"
+              hook2 = "#ifdef CONFIG_KSU\n\tksu_handle_execveat((int *)AT_FDCWD, &filename, &argv, &envp, 0);\n#endif\n\t"
+              t = t[:m2.end() - len("return do_execveat_common(")] + hook2 + t[m2.end() - len("return do_execveat_common("):]
+              open(p, "w").write(t)
+              print("OK: fs/exec.c patched")
+
+          # 2. fs/open.c
+          p = "fs/open.c"
+          t = open(p, "r").read()
+          if "ksu_handle_faccessat" not in t:
+              decl = (
+                  "#ifdef CONFIG_KSU\n"
+                  "__attribute__((hot))\n"
+                  "extern int ksu_handle_faccessat(int *dfd, const char __user **filename_user,\n"
+                  "\t\t\t\tint *mode, int *flags);\n"
+                  "#endif\n\n"
+              )
+              m = re.search(r'(?m)^SYSCALL_DEFINE3\s*\(\s*faccessat\b', t)
+              assert m, "SYSCALL_DEFINE3(faccessat) not found in fs/open.c"
+              t = t[:m.start()] + decl + t[m.start():]
+              m2 = re.search(r'(SYSCALL_DEFINE3\s*\(\s*faccessat\b.*?)(\n\tif\s*\(\s*mode\s*&\s*~S_IRWXO\s*\))', t, flags=re.S)
+              assert m2, "faccessat body anchor not found"
+              hook = "\n#ifdef CONFIG_KSU\n\tksu_handle_faccessat(&dfd, &filename, &mode, NULL);\n#endif\n"
+              t = t[:m2.start(2)] + hook + t[m2.start(2):]
+              open(p, "w").write(t)
+              print("OK: fs/open.c patched")
+
+          # 3. fs/read_write.c
+          p = "fs/read_write.c"
+          t = open(p, "r").read()
+          if "ksu_handle_sys_read" not in t:
+              decl = (
+                  "#ifdef CONFIG_KSU\n"
+                  "extern bool ksu_vfs_read_hook __read_mostly;\n"
+                  "extern __attribute__((cold)) int ksu_handle_sys_read(unsigned int fd,\n"
+                  "\t\t\t\t\tchar __user **buf_ptr, size_t *count_ptr);\n"
+                  "#endif\n\n"
+              )
+              m = re.search(r'(?m)^SYSCALL_DEFINE3\s*\(\s*read\b', t)
+              assert m, "SYSCALL_DEFINE3(read) not found in fs/read_write.c"
+              t = t[:m.start()] + decl + t[m.start():]
+              m2 = re.search(r'(SYSCALL_DEFINE3\s*\(\s*read\b.*?)(\n\tif\s*\(\s*f\.file\s*\)\s*\{)', t, flags=re.S)
+              assert m2, "sys_read body anchor not found"
+              hook = "\n#ifdef CONFIG_KSU\n\tif (unlikely(ksu_vfs_read_hook))\n\t\tksu_handle_sys_read(fd, &buf, &count);\n#endif\n"
+              t = t[:m2.start(2)] + hook + t[m2.start(2):]
+              open(p, "w").write(t)
+              print("OK: fs/read_write.c patched")
+
+          # 4. fs/stat.c
+          p = "fs/stat.c"
+          t = open(p, "r").read()
+          if "ksu_handle_stat" not in t:
+              decl = (
+                  "#ifdef CONFIG_KSU\n"
+                  "__attribute__((hot))\n"
+                  "extern int ksu_handle_stat(int *dfd, const char __user **filename_user,\n"
+                  "\t\t\t   int *flags);\n"
+                  "#endif\n\n"
+              )
+              m = re.search(r'(?m)^SYSCALL_DEFINE4\s*\(\s*newfstatat\b', t)
+              assert m, "SYSCALL_DEFINE4(newfstatat) not found in fs/stat.c"
+              t = t[:m.start()] + decl + t[m.start():]
+              m2 = re.search(r'(SYSCALL_DEFINE4\s*\(\s*newfstatat\b.*?)(\n\terror\s*=\s*vfs_fstatat\s*\()', t, flags=re.S)
+              assert m2, "newfstatat body anchor not found"
+              hook = "\n#ifdef CONFIG_KSU\n\tksu_handle_stat(&dfd, &filename, &flag);\n#endif\n"
+              t = t[:m2.start(2)] + hook + t[m2.start(2):]
+              open(p, "w").write(t)
+              print("OK: fs/stat.c patched")
+
+          # 5. kernel/reboot.c
+          p = "kernel/reboot.c"
+          t = open(p, "r").read()
+          if "ksu_handle_sys_reboot" not in t:
+              decl = (
+                  "#ifdef CONFIG_KSU\n"
+                  "extern int ksu_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user **arg);\n"
+                  "#endif\n\n"
+              )
+              m = re.search(r'(?m)^SYSCALL_DEFINE4\s*\(\s*reboot\b', t)
+              assert m, "SYSCALL_DEFINE4(reboot) not found in kernel/reboot.c"
+              t = t[:m.start()] + decl + t[m.start():]
+              m2 = re.search(r'(SYSCALL_DEFINE4\s*\(\s*reboot\b.*?)(\n\t/\*\s*We only trust the superuser)', t, flags=re.S)
+              assert m2, "reboot body anchor not found"
+              hook = "\n#ifdef CONFIG_KSU\n\tksu_handle_sys_reboot(magic1, magic2, cmd, &arg);\n#endif\n"
+              t = t[:m2.start(2)] + hook + t[m2.start(2):]
+              open(p, "w").write(t)
+              print("OK: kernel/reboot.c patched")
+
+          # 6. kernel/seccomp.c
+          p = "kernel/seccomp.c"
+          t = open(p, "r").read()
+          if "0xDEADBEEFU" not in t:
+              if "#include <asm/unistd.h>" not in t and "#include <linux/unistd.h>" not in t:
+                  t = "#include <linux/unistd.h>\n" + t
+              m = re.search(r'(?m)^([ \t]+[a-zA-Z0-9_]+\s*=\s*seccomp_run_filters\()', t)
+              assert m, "call site '= seccomp_run_filters(' not found in kernel/seccomp.c"
+              hook = (
+                  "#ifdef CONFIG_KSU\n"
+                  "\tif (sd && sd->nr == __NR_reboot &&\n"
+                  "\t    (unsigned int)sd->args[0] == 0xDEADBEEFU)\n"
+                  "\t\treturn 0;\n"
+                  "#endif\n"
+              )
+              t = t[:m.start()] + hook + t[m.start():]
+              open(p, "w").write(t)
+              print("OK: kernel/seccomp.c patched at call site")
+          EOF
+
+      - name: Integrate SuSFS v1.5.5 (${{ matrix.variant }})
+        if: matrix.variant == 'ksu-next-susfs' || matrix.variant == 'bakasu-susfs' || matrix.variant == 'sukisu-nova-susfs'
+        run: |
+          VARIANT="${{ matrix.variant }}"
+          rm -rf "$HOME/susfs4ksu" "$HOME/ksu_action"
+          git clone --depth=1 https://gitlab.com/simonpunk/susfs4ksu.git -b kernel-4.9 "$HOME/susfs4ksu"
+
+          cp -fv "$HOME/susfs4ksu/kernel_patches/fs/"* fs/
+          cp -fv "$HOME/susfs4ksu/kernel_patches/include/linux/"* include/linux/
+
+          patch -p1 --forward < "$HOME/susfs4ksu/kernel_patches/50_add_susfs_in_kernel-4.9.patch" || true
+          rm -f fs/namei.c.rej fs/namespace.c.rej fs/proc/task_mmu.c.rej fs/readdir.c.rej kernel/sys.c.rej
+
+          python3 - << 'EOF'
+          import re
+
+          # 1. fs/namespace.c Hunk #1
+          p = "fs/namespace.c"
+          t = open(p, "r").read()
+          if "static DEFINE_IDA(susfs_mnt_id_ida);" not in t:
+              inc_anchor = '#include "internal.h"\n'
+              inc_block = (
+                  '#if defined(CONFIG_KSU_SUSFS_SUS_MOUNT) || defined(CONFIG_KSU_SUSFS_TRY_UMOUNT)\n'
+                  '#include <linux/susfs_def.h>\n'
+                  '#endif\n'
+              )
+              if inc_anchor in t and "linux/susfs_def.h" not in t:
+                  t = t.replace(inc_anchor, inc_block + inc_anchor, 1)
+
+              var_anchor = "unsigned int sysctl_mount_max __read_mostly = 100000;"
+              assert var_anchor in t, "sysctl_mount_max anchor not found in fs/namespace.c"
+              var_block = (
+                  "#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n"
+                  "extern bool susfs_is_current_ksu_domain(void);\n"
+                  "extern bool susfs_is_current_zygote_domain(void);\n\n"
+                  "static DEFINE_IDA(susfs_mnt_id_ida);\n"
+                  "static DEFINE_IDA(susfs_mnt_group_ida);\n"
+                  "static int susfs_mnt_id_start = DEFAULT_SUS_MNT_ID;\n"
+                  "static int susfs_mnt_group_start = DEFAULT_SUS_MNT_GROUP_ID;\n\n"
+                  "#define CL_ZYGOTE_COPY_MNT_NS BIT(24) /* used by copy_mnt_ns() */\n"
+                  "#define CL_COPY_MNT_NS BIT(25) /* used by copy_mnt_ns() */\n"
+                  "#endif\n\n"
+                  "#ifdef CONFIG_KSU_SUSFS_AUTO_ADD_SUS_KSU_DEFAULT_MOUNT\n"
+                  "extern void susfs_auto_add_sus_ksu_default_mount(const char __user *to_pathname);\n"
+                  "bool susfs_is_auto_add_sus_ksu_default_mount_enabled = true;\n"
+                  "#endif\n"
+                  "#ifdef CONFIG_KSU_SUSFS_AUTO_ADD_SUS_BIND_MOUNT\n"
+                  "extern int susfs_auto_add_sus_bind_mount(const char *pathname, struct path *path_target);\n"
+                  "bool susfs_is_auto_add_sus_bind_mount_enabled = true;\n"
+                  "#endif\n"
+                  "#ifdef CONFIG_KSU_SUSFS_AUTO_ADD_TRY_UMOUNT_FOR_BIND_MOUNT\n"
+                  "extern void susfs_auto_add_try_umount_for_bind_mount(struct path *path);\n"
+                  "bool susfs_is_auto_add_try_umount_for_bind_mount_enabled = true;\n"
+                  "#endif\n\n"
+              )
+              t = t.replace(var_anchor, var_block + var_anchor, 1)
+              open(p, "w").write(t)
+              print("OK: fixed fs/namespace.c Hunk #1")
+
+          # 2. fs/proc/task_mmu.c Hunk #1
+          p = "fs/proc/task_mmu.c"
+          t = open(p, "r").read()
+          if "linux/susfs_def.h" not in t:
+              anchor = "#include <asm/elf.h>"
+              assert anchor in t, "asm/elf.h anchor not found in fs/proc/task_mmu.c"
+              block = (
+                  "#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT\n"
+                  "#include <linux/susfs_def.h>\n"
+                  "#endif\n\n"
+              )
+              t = t.replace(anchor, block + anchor, 1)
+              open(p, "w").write(t)
+              print("OK: fixed fs/proc/task_mmu.c Hunk #1")
+
+          # 3. fs/readdir.c filldir & filldir64
+          p = "fs/readdir.c"
+          t = open(p, "r").read()
+          patched_rd = 0
+          for fn_name in ("filldir", "filldir64"):
+              m = re.search(rf'(static\s+int\s+{fn_name}\s*\([^)]*\)\s*\{{.*?\n\tbuf->error\s*=\s*-EINVAL;)', t, flags=re.S)
+              assert m, f"anchor not found in {fn_name} of fs/readdir.c"
+              if "susfs_sus_ino_for_filldir64" not in m.group(0):
+                  sig = m.group(0).split("{", 1)[0]
+                  ino_var = "d_ino" if re.search(r'\bd_ino\b', sig) else "ino"
+                  hook = (
+                      "\n#ifdef CONFIG_KSU_SUSFS_SUS_PATH\n"
+                      f"\tif (likely(current->susfs_task_state & TASK_STRUCT_NON_ROOT_USER_APP_PROC) && susfs_sus_ino_for_filldir64({ino_var})) {{\n"
+                      "\t\treturn 0;\n"
+                      "\t}\n"
+                      "#endif"
+                  )
+                  pos = m.end() - len("\n\tbuf->error = -EINVAL;")
+                  t = t[:pos] + hook + t[pos:]
+                  patched_rd += 1
+                  print(f"OK: fixed fs/readdir.c {fn_name} (using {ino_var})")
+          if patched_rd:
+              open(p, "w").write(t)
+
+          # 4. kernel/sys.c newuname spoof
+          p = "kernel/sys.c"
+          t = open(p, "r").read()
+          if "susfs_spoof_uname" not in t:
+              m = re.search(
+                  r'(SYSCALL_DEFINE1\s*\(\s*newuname\s*,\s*struct\s+new_utsname\s+__user\s*\*\s*,\s*name\s*\)\s*\{.*?\n\})',
+                  t,
+                  flags=re.S
+              )
+              assert m, "SYSCALL_DEFINE1(newuname) not found in kernel/sys.c"
+              repl = (
+                  "#ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME\n"
+                  "extern void susfs_spoof_uname(struct new_utsname* tmp);\n"
+                  "#endif\n"
+                  "SYSCALL_DEFINE1(newuname, struct new_utsname __user *, name)\n"
+                  "{\n"
+                  "\tstruct new_utsname tmp;\n\n"
+                  "\tdown_read(&uts_sem);\n"
+                  "\tmemcpy(&tmp, utsname(), sizeof(tmp));\n"
+                  "#ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME\n"
+                  "\tsusfs_spoof_uname(&tmp);\n"
+                  "#endif\n"
+                  "\tup_read(&uts_sem);\n"
+                  "\tif (copy_to_user(name, &tmp, sizeof(tmp)))\n"
+                  "\t\treturn -EFAULT;\n\n"
+                  "\tif (override_release(name->release, sizeof(name->release)))\n"
+                  "\t\treturn -EFAULT;\n"
+                  "\tif (override_architecture(name))\n"
+                  "\t\treturn -EFAULT;\n"
+                  "\treturn 0;\n"
+                  "}"
+              )
+              t = t[:m.start()] + repl + t[m.end():]
+              open(p, "w").write(t)
+              print("OK: fixed kernel/sys.c Hunk #1 (newuname)")
+
+          print("INFO: skipped fs/namei.c Hunk #4 (may_create_in_sticky absent in 4.9.117)")
+          EOF
+
+          if find . -maxdepth 4 -name "*.rej" | grep -q .; then
+            for r in $(find . -maxdepth 4 -name "*.rej" | sort); do
+              echo "=== UNEXPECTED KERNEL REJECT: $r ==="
+              cat "$r"
+            done
+            exit 1
+          fi
+
+          if [ "$VARIANT" = "ksu-next-susfs" ]; then
+            git clone --depth=1 https://github.com/xiaoleGun/KernelSU_Action.git "$HOME/ksu_action"
+            (cd KernelSU-Next && patch -p1 --forward < "$HOME/ksu_action/patches/susfs/10_enable_susfs_for_ksu-legacy.patch") || true
+            rm -f KernelSU-Next/kernel/core/init.c.rej
+            python3 - << 'EOF'
+          p = "KernelSU-Next/kernel/core/init.c"
+          t = open(p, "r").read()
+          if "linux/susfs.h" not in t:
+              anchor = "extern void __init ksu_lsm_hook_init(void);"
+              assert anchor in t, "ksu_lsm_hook_init anchor not found in core/init.c"
+              inc = (
+                  "#ifdef CONFIG_KSU_SUSFS\n"
+                  "#include <linux/susfs.h>\n"
+                  "#endif\n\n"
+              )
+              t = t.replace(anchor, inc + anchor, 1)
+              open(p, "w").write(t)
+              print("OK: fixed KernelSU-Next/kernel/core/init.c Hunk #1")
+          EOF
+            if find KernelSU-Next -name "*.rej" | grep -q .; then
+              for r in $(find KernelSU-Next -name "*.rej" | sort); do
+                echo "=== UNEXPECTED KSU REJECT: $r ==="
+                cat "$r"
+              done
+              exit 1
+            fi
+          fi
+          echo "OK: SuSFS v1.5.5 kernel patches applied for $VARIANT!"
+
+      - name: Integrate WireGuard (in-tree)
+        run: |
+          if [ ! -f net/wireguard/Kconfig ]; then
+            rm -rf "$HOME/wg"
+            git clone --depth=1 https://git.zx2c4.com/wireguard-linux-compat "$HOME/wg"
+            "$HOME/wg/kernel-tree-scripts/create-patch.sh" | patch -p1
+            ls -la net/wireguard
+            echo "OK: WireGuard patched in-tree"
+          else
+            echo "OK: WireGuard already present"
+          fi
+
+      - name: Apply kernel-source default tuning (VM + I/O)
+        run: |
+          python3 - << 'EOF'
+          import re
+
+          def patch_file(path, pattern, repl, desc):
+              t = open(path, "r", errors="replace").read()
+              t2, n = re.subn(pattern, repl, t, count=1)
+              if n:
+                  open(path, "w").write(t2)
+                  print(f"OK: {desc} ({path})")
+              else:
+                  print(f"SKIP: {desc} pattern not found in {path}")
+
+          patch_file("mm/swap.c", r'\bpage_cluster\s*=\s*3\s*;', "page_cluster = 0;", "page_cluster=0")
+          patch_file("mm/vmscan.c", r'(int\s+vm_swappiness\s*=\s*)60(\s*;)', r'\g<1>100\g<2>', "vm_swappiness=100")
+          patch_file("mm/page-writeback.c", r'(int\s+vm_dirty_ratio\s*=\s*)20(\s*;)', r'\g<1>15\g<2>', "vm_dirty_ratio=15")
+          patch_file("mm/page-writeback.c", r'(int\s+dirty_background_ratio\s*=\s*)10(\s*;)', r'\g<1>5\g<2>', "dirty_background_ratio=5")
+          patch_file("include/linux/mm.h", r'(#define\s+VM_MAX_READAHEAD\s+)128\b', r'\g<1>256', "VM_MAX_READAHEAD=256")
+          EOF
+
+      - name: Configure defconfig
+        run: |
+          VARIANT="${{ matrix.variant }}"
+          touch .scmversion
+          export PATH="$HOME/toolchain/clang/bin:$HOME/toolchain/gcc64/bin:$PATH"
+          export ARCH=arm64
+          export SUBARCH=arm64
+          make O=out ARCH=arm64 CC=clang \
+            CLANG_TRIPLE=aarch64-linux-gnu- \
+            CROSS_COMPILE=aarch64-linux-android- \
+            stock_19451_defconfig
+
+          # Common Tatsumaki config
+          scripts/config --file out/.config \
+            --enable CONFIG_MODVERSIONS \
+            --enable CONFIG_MODULE_FORCE_LOAD \
+            --set-str CONFIG_LOCALVERSION "-Tatsumaki" \
+            --enable CONFIG_CPU_FREQ_GOV_SCHEDUTIL \
+            --enable CONFIG_CPU_FREQ_GOV_CONSERVATIVE \
+            --enable CONFIG_CPU_FREQ_GOV_ONDEMAND \
+            --enable CONFIG_CPU_FREQ_GOV_INTERACTIVE \
+            --enable CONFIG_CPU_FREQ_GOV_POWERSAVE \
+            --enable CONFIG_CPU_FREQ_GOV_PERFORMANCE \
+            --enable CONFIG_IOSCHED_NOOP \
+            --enable CONFIG_IOSCHED_DEADLINE \
+            --enable CONFIG_IOSCHED_CFQ \
+            --enable CONFIG_DEFAULT_DEADLINE \
+            --enable CONFIG_ZSMALLOC \
+            --enable CONFIG_ZRAM \
+            --enable CONFIG_CRYPTO_LZ4 \
+            --enable CONFIG_CRYPTO_LZO \
+            --enable CONFIG_CRYPTO_DEFLATE \
+            --enable CONFIG_CRYPTO_ZSTD \
+            --enable CONFIG_WIREGUARD \
+            --enable CONFIG_NET_SCHED \
+            --enable CONFIG_NET_SCH_FQ \
+            --enable CONFIG_NET_SCH_FQ_CODEL \
+            --enable CONFIG_NET_SCH_CODEL \
+            --enable CONFIG_NET_SCH_SFQ \
+            --enable CONFIG_NET_SCH_HTB \
+            --enable CONFIG_NET_SCH_DEFAULT \
+            --enable CONFIG_DEFAULT_FQ \
+            --enable CONFIG_TCP_CONG_ADVANCED \
+            --enable CONFIG_TCP_CONG_BBR \
+            --enable CONFIG_TCP_CONG_WESTWOOD \
+            --enable CONFIG_TCP_CONG_HTCP \
+            --enable CONFIG_TCP_CONG_BIC \
+            --enable CONFIG_TCP_CONG_RENO \
+            --enable CONFIG_TCP_CONG_CUBIC \
+            --enable CONFIG_DEFAULT_BBR \
+            --set-str CONFIG_DEFAULT_TCP_CONG "bbr" \
+            --enable CONFIG_NETFILTER_XT_TARGET_HL \
+            --enable CONFIG_IP_NF_MATCH_TTL \
+            --enable CONFIG_USB_RTL8152 \
+            --enable CONFIG_USB_NET_AX8817X \
+            --enable CONFIG_NTFS_FS \
+            --enable CONFIG_EXFAT_FS
+
+          case "$VARIANT" in
+            vanilla)
+              scripts/config --file out/.config \
+                --enable CONFIG_KALLSYMS \
+                --enable CONFIG_KALLSYMS_ALL
+              ;;
+            ksu-next-susfs)
+              scripts/config --file out/.config \
+                --enable CONFIG_KSU \
+                --disable CONFIG_KSU_DEBUG \
+                --disable CONFIG_KSU_KPROBE_HOOKS \
+                --enable CONFIG_KSU_SUSFS \
+                --enable CONFIG_KSU_SUSFS_SUS_PATH \
+                --enable CONFIG_KSU_SUSFS_SUS_MOUNT \
+                --enable CONFIG_KSU_SUSFS_AUTO_ADD_SUS_KSU_DEFAULT_MOUNT \
+                --enable CONFIG_KSU_SUSFS_AUTO_ADD_SUS_BIND_MOUNT \
+                --enable CONFIG_KSU_SUSFS_SUS_KSTAT \
+                --enable CONFIG_KSU_SUSFS_SUS_OVERLAYFS \
+                --enable CONFIG_KSU_SUSFS_TRY_UMOUNT \
+                --enable CONFIG_KSU_SUSFS_AUTO_ADD_TRY_UMOUNT_FOR_BIND_MOUNT \
+                --enable CONFIG_KSU_SUSFS_SPOOF_UNAME \
+                --enable CONFIG_KSU_SUSFS_ENABLE_LOG \
+                --enable CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS \
+                --enable CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG \
+                --enable CONFIG_KSU_SUSFS_OPEN_REDIRECT \
+                --enable CONFIG_KSU_SUSFS_SUS_SU
+              ;;
+            bakasu-susfs)
+              scripts/config --file out/.config \
+                --enable CONFIG_KSU \
+                --disable CONFIG_KSU_DEBUG \
+                --enable CONFIG_KSU_SUSFS \
+                --enable CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS
+              ;;
+            sukisu-nova-susfs)
+              scripts/config --file out/.config \
+                --enable CONFIG_KSU \
+                --disable CONFIG_KSU_DEBUG \
+                --disable CONFIG_KPM \
+                --enable CONFIG_KSU_SUSFS \
+                --enable CONFIG_KSU_SUSFS_INLINE_HOOK \
+                --enable CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS
+              ;;
+            rksu)
+              scripts/config --file out/.config \
+                --enable CONFIG_KSU \
+                --disable CONFIG_KSU_DEBUG
+              ;;
+          esac
+
+          make O=out ARCH=arm64 CC=clang \
+            CLANG_TRIPLE=aarch64-linux-gnu- \
+            CROSS_COMPILE=aarch64-linux-android- \
+            olddefconfig
+
+          echo "=== FINAL CONFIG CHECK ($VARIANT) ==="
+          grep -E "CONFIG_LOCALVERSION=|CONFIG_KSU|CONFIG_KPM|CONFIG_KALLSYMS|CONFIG_MODVERSIONS|CONFIG_MODULE_FORCE_LOAD|CONFIG_WIREGUARD|CONFIG_TCP_CONG_BBR|CONFIG_DEFAULT_TCP_CONG|CONFIG_NET_SCH_FQ|CONFIG_CRYPTO_LZ4|CONFIG_CRYPTO_ZSTD|CONFIG_DEFAULT_DEADLINE|CONFIG_NTFS_FS|CONFIG_EXFAT_FS|CONFIG_USB_RTL8152" out/.config || true
+          grep -q "^CONFIG_MODVERSIONS=y" out/.config
+          grep -q "^CONFIG_MODULE_FORCE_LOAD=y" out/.config
+          if [ "$VARIANT" != "vanilla" ]; then
+            grep -q "^CONFIG_KSU=y" out/.config
+          fi
+          if [ "$VARIANT" = "ksu-next-susfs" ] || [ "$VARIANT" = "bakasu-susfs" ] || [ "$VARIANT" = "sukisu-nova-susfs" ]; then
+            grep -q "^CONFIG_KSU_SUSFS=y" out/.config
+          fi
+          if [ "$VARIANT" = "vanilla" ]; then
+            grep -q "^CONFIG_KALLSYMS=y" out/.config
+            grep -q "^CONFIG_KALLSYMS_ALL=y" out/.config
+          fi
+
+      - name: Build kernel (Image.gz-dtb)
+        run: |
+          export PATH="$HOME/toolchain/clang/bin:$HOME/toolchain/gcc64/bin:$PATH"
+          export ARCH=arm64
+          export SUBARCH=arm64
+          make -j"$(nproc)" O=out ARCH=arm64 CC=clang \
+            CLANG_TRIPLE=aarch64-linux-gnu- \
+            CROSS_COMPILE=aarch64-linux-android- \
+            Image.gz-dtb
+
+      - name: Package AnyKernel3 zip
+        run: |
+          ZIP_NAME="${{ steps.meta.outputs.zip_name }}"
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git ak3
+          rm -rf ak3/.git ak3/modules ak3/patch ak3/ramdisk
+          cp out/arch/arm64/boot/Image.gz-dtb ak3/Image.gz-dtb
+
+          cat > ak3/init.tatsumaki.rc << 'EOF'
+          on property:sys.boot_completed=1
+              # CPU governor
+              write /sys/devices/system/cpu/cpufreq/policy0/scaling_governor schedplus
+              write /sys/devices/system/cpu/cpufreq/policy4/scaling_governor schedplus
+
+              # VM (2GB RAM safe defaults)
+              write /proc/sys/vm/page-cluster 0
+              write /proc/sys/vm/swappiness 100
+              write /proc/sys/vm/vfs_cache_pressure 100
+              write /proc/sys/vm/dirty_ratio 15
+              write /proc/sys/vm/dirty_background_ratio 5
+
+              # I/O (eMMC + zram)
+              write /sys/block/mmcblk0/queue/scheduler deadline
+              write /sys/block/mmcblk0/queue/read_ahead_kb 256
+              write /sys/block/mmcblk0/queue/iostats 0
+              write /sys/block/mmcblk0/queue/add_random 0
+              write /sys/block/zram0/queue/iostats 0
+              write /sys/block/zram0/queue/add_random 0
+
+              # Network
+              write /proc/sys/net/core/default_qdisc fq
+              write /proc/sys/net/ipv4/tcp_congestion_control bbr
+              write /proc/sys/net/ipv4/tcp_fastopen 3
+          EOF
+
+          cat > ak3/anykernel.sh << 'EOF'
+          ### AnyKernel3 Ramdisk Mod Script
+          ## osm0sis @ xda-developers
+          properties() { '
+          kernel.string=Tatsumaki for Oppo A12 (CPH2083/OP4BFB)
+          do.devicecheck=0
+          do.modules=0
+          do.systemless=0
+          do.cleanup=1
+          do.cleanuponabort=0
+          device.name1=CPH2083
+          device.name2=OP4BFB
+          '; }
+
+          BLOCK=/dev/block/mmcblk0p30;
+          IS_SLOT_DEVICE=0;
+          RAMDISK_COMPRESSION=auto;
+          PATCH_VBMETA_FLAG=auto;
+          block=$BLOCK;
+          is_slot_device=$IS_SLOT_DEVICE;
+          ramdisk_compression=$RAMDISK_COMPRESSION;
+
+          . tools/ak3-core.sh;
+
+          split_boot;
+          flash_boot;
+
+          # Install init.tatsumaki.rc safely on system partition (ZERO touch /vendor)
+          MNT="/tmp/tatsumaki_sys";
+          mkdir -p "$MNT";
+          umount -l "$MNT" 2>/dev/null || true;
+          umount -l /system_root 2>/dev/null || true;
+          umount -l /system 2>/dev/null || true;
+
+          MERR="";
+          MOUNTED_RW=0;
+          for DEV in /dev/block/mmcblk0p37 /dev/block/platform/bootdevice/by-name/system; do
+            [ -e "$DEV" ] || continue;
+            if [ "$MOUNTED_RW" -eq 0 ]; then
+              MERR="$(mount -t ext4 -o rw "$DEV" "$MNT" 2>&1)" || \
+              MERR="$(mount -o rw "$DEV" "$MNT" 2>&1)" || true;
+              if awk -v m="$MNT" '$2==m && $4 ~ /(^|,)rw(,|$)/ {found=1} END{exit !found}' /proc/mounts; then
+                MOUNTED_RW=1;
+                break;
+              fi;
+              mount -o rw,remount "$MNT" 2>/dev/null || true;
+              if awk -v m="$MNT" '$2==m && $4 ~ /(^|,)rw(,|$)/ {found=1} END{exit !found}' /proc/mounts; then
+                MOUNTED_RW=1;
+                break;
+              fi;
+              umount -l "$MNT" 2>/dev/null || true;
+            fi;
+          done;
+
+          if [ "$MOUNTED_RW" -eq 1 ]; then
+            RC_DIR="";
+            if [ -d "$MNT/system/etc/init" ]; then
+              RC_DIR="$MNT/system/etc/init";
+            elif [ -d "$MNT/etc/init" ]; then
+              RC_DIR="$MNT/etc/init";
+            fi;
+            if [ -n "$RC_DIR" ]; then
+              cp -f "$home/init.tatsumaki.rc" "$RC_DIR/init.tatsumaki.rc";
+              chmod 0644 "$RC_DIR/init.tatsumaki.rc";
+              chcon u:object_r:system_file:s0 "$RC_DIR/init.tatsumaki.rc" 2>/dev/null || true;
+              sync;
+              if [ -s "$RC_DIR/init.tatsumaki.rc" ]; then
+                ui_print "OK: Installed $RC_DIR/init.tatsumaki.rc";
+              else
+                ui_print "WARN: init.tatsumaki.rc copy verification failed";
+              fi;
+            else
+              ui_print "WARN: init dir not found under $MNT";
+            fi;
+          else
+            ui_print "WARN: failed to mount system rw at $MNT ($MERR), skipped init.tatsumaki.rc";
+          fi;
+          umount -l "$MNT" 2>/dev/null || true;
+          rmdir "$MNT" 2>/dev/null || true;
+          EOF
+
+          cd ak3 && zip -r9 "../${ZIP_NAME}.zip" * -x .git README.md '*placeholder'
+          ls -lh "../${ZIP_NAME}.zip"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.meta.outputs.zip_name }}
+          path: ${{ steps.meta.outputs.zip_name }}.zip
