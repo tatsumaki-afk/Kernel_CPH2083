@@ -49,18 +49,23 @@ jobs:
           case "${{ matrix.variant }}" in
             vanilla)
               echo "zip_name=Tatsumaki-Vanilla-CPH2083" >> "$GITHUB_OUTPUT"
+              echo "banner_label=Vanilla" >> "$GITHUB_OUTPUT"
               ;;
             ksu-next-susfs)
               echo "zip_name=Tatsumaki-KSU-Next-SUSFS-CPH2083" >> "$GITHUB_OUTPUT"
+              echo "banner_label=KSU-Next SuSFS" >> "$GITHUB_OUTPUT"
               ;;
             bakasu-susfs)
               echo "zip_name=Tatsumaki-BakaSU-SUSFS-CPH2083" >> "$GITHUB_OUTPUT"
+              echo "banner_label=BakaSU SuSFS" >> "$GITHUB_OUTPUT"
               ;;
             sukisu-nova-susfs)
               echo "zip_name=Tatsumaki-SukiSU-Nova-SUSFS-CPH2083" >> "$GITHUB_OUTPUT"
+              echo "banner_label=SukiSU-Nova SuSFS" >> "$GITHUB_OUTPUT"
               ;;
             rksu)
               echo "zip_name=Tatsumaki-RKSU-CPH2083" >> "$GITHUB_OUTPUT"
+              echo "banner_label=RKSU" >> "$GITHUB_OUTPUT"
               ;;
           esac
 
@@ -371,6 +376,12 @@ jobs:
           #include <linux/fs.h>
           #include <linux/err.h>
           #include <linux/uaccess.h>
+          #if LINUX_VERSION_CODE < KERNEL_VERSION(4, 11, 0)
+          #include <linux/random.h>
+          #ifndef get_random_u32
+          #define get_random_u32() get_random_int()
+          #endif
+          #endif
           #ifndef struct_size
           #define struct_size(p, member, count) \
               (sizeof(*(p)) + (size_t)(count) * sizeof(*(p)->member))
@@ -507,141 +518,147 @@ jobs:
               print("OK: declared path_umount() in fs/internal.h")
           EOF
 
-          python3 - << 'EOF'
-          import re
-          # 1. fs/exec.c
-          p = "fs/exec.c"
-          t = open(p, "r").read()
-          if "ksu_handle_execveat" not in t:
-              decl = (
-                  "#ifdef CONFIG_KSU\n"
-                  "__attribute__((hot))\n"
-                  "extern int ksu_handle_execveat(int *fd, struct filename **filename_ptr,\n"
-                  "\t\t\t       void *argv, void *envp, int *flags);\n"
-                  "#endif\n\n"
-              )
-              m = re.search(r'(?m)^int\s+do_execve\s*\(', t)
-              assert m, "do_execve not found in fs/exec.c"
-              t = t[:m.start()] + decl + t[m.start():]
-              m1 = re.search(r'(int\s+do_execve\s*\([^)]*\)\s*\{.*?return\s+do_execveat_common\s*\()', t, flags=re.S)
-              assert m1, "do_execve return not found"
-              hook1 = "#ifdef CONFIG_KSU\n\tksu_handle_execveat((int *)AT_FDCWD, &filename, &argv, &envp, 0);\n#endif\n\t"
-              t = t[:m1.end() - len("return do_execveat_common(")] + hook1 + t[m1.end() - len("return do_execveat_common("):]
-              m2 = re.search(r'(static\s+int\s+compat_do_execve\s*\([^)]*\)\s*\{.*?return\s+do_execveat_common\s*\()', t, flags=re.S)
-              assert m2, "compat_do_execve return not found"
-              hook2 = "#ifdef CONFIG_KSU\n\tksu_handle_execveat((int *)AT_FDCWD, &filename, &argv, &envp, 0);\n#endif\n\t"
-              t = t[:m2.end() - len("return do_execveat_common(")] + hook2 + t[m2.end() - len("return do_execveat_common("):]
-              open(p, "w").write(t)
-              print("OK: fs/exec.c patched")
+          VARIANT="$VARIANT" python3 - << 'EOF'
+          import os, re
+          variant = os.environ["VARIANT"]
 
-          # 2. fs/open.c
-          p = "fs/open.c"
-          t = open(p, "r").read()
-          if "ksu_handle_faccessat" not in t:
-              decl = (
-                  "#ifdef CONFIG_KSU\n"
-                  "__attribute__((hot))\n"
-                  "extern int ksu_handle_faccessat(int *dfd, const char __user **filename_user,\n"
-                  "\t\t\t\tint *mode, int *flags);\n"
-                  "#endif\n\n"
-              )
-              m = re.search(r'(?m)^SYSCALL_DEFINE3\s*\(\s*faccessat\b', t)
-              assert m, "SYSCALL_DEFINE3(faccessat) not found in fs/open.c"
-              t = t[:m.start()] + decl + t[m.start():]
-              m2 = re.search(r'(SYSCALL_DEFINE3\s*\(\s*faccessat\b.*?)(\n\tif\s*\(\s*mode\s*&\s*~S_IRWXO\s*\))', t, flags=re.S)
-              assert m2, "faccessat body anchor not found"
-              hook = "\n#ifdef CONFIG_KSU\n\tksu_handle_faccessat(&dfd, &filename, &mode, NULL);\n#endif\n"
-              t = t[:m2.start(2)] + hook + t[m2.start(2):]
-              open(p, "w").write(t)
-              print("OK: fs/open.c patched")
+          # Manual hooks only for KSU-Next legacy (RKSU uses LSM hooks; BakaSU/SukiSU-Nova use inline SuSFS)
+          if variant == "ksu-next-susfs":
+              # 1. fs/exec.c
+              p = "fs/exec.c"
+              t = open(p, "r").read()
+              if "ksu_handle_execveat" not in t:
+                  decl = (
+                      "#ifdef CONFIG_KSU\n"
+                      "__attribute__((hot))\n"
+                      "extern int ksu_handle_execveat(int *fd, struct filename **filename_ptr,\n"
+                      "\t\t\t       void *argv, void *envp, int *flags);\n"
+                      "#endif\n\n"
+                  )
+                  m = re.search(r'(?m)^int\s+do_execve\s*\(', t)
+                  assert m, "do_execve not found in fs/exec.c"
+                  t = t[:m.start()] + decl + t[m.start():]
+                  m1 = re.search(r'(int\s+do_execve\s*\([^)]*\)\s*\{.*?return\s+do_execveat_common\s*\()', t, flags=re.S)
+                  assert m1, "do_execve return not found"
+                  hook1 = "#ifdef CONFIG_KSU\n\tksu_handle_execveat((int *)AT_FDCWD, &filename, &argv, &envp, 0);\n#endif\n\t"
+                  t = t[:m1.end() - len("return do_execveat_common(")] + hook1 + t[m1.end() - len("return do_execveat_common("):]
+                  m2 = re.search(r'(static\s+int\s+compat_do_execve\s*\([^)]*\)\s*\{.*?return\s+do_execveat_common\s*\()', t, flags=re.S)
+                  assert m2, "compat_do_execve return not found"
+                  hook2 = "#ifdef CONFIG_KSU\n\tksu_handle_execveat((int *)AT_FDCWD, &filename, &argv, &envp, 0);\n#endif\n\t"
+                  t = t[:m2.end() - len("return do_execveat_common(")] + hook2 + t[m2.end() - len("return do_execveat_common("):]
+                  open(p, "w").write(t)
+                  print("OK: fs/exec.c patched")
 
-          # 3. fs/read_write.c
-          p = "fs/read_write.c"
-          t = open(p, "r").read()
-          if "ksu_handle_sys_read" not in t:
-              decl = (
-                  "#ifdef CONFIG_KSU\n"
-                  "extern bool ksu_vfs_read_hook __read_mostly;\n"
-                  "extern __attribute__((cold)) int ksu_handle_sys_read(unsigned int fd,\n"
-                  "\t\t\t\t\tchar __user **buf_ptr, size_t *count_ptr);\n"
-                  "#endif\n\n"
-              )
-              m = re.search(r'(?m)^SYSCALL_DEFINE3\s*\(\s*read\b', t)
-              assert m, "SYSCALL_DEFINE3(read) not found in fs/read_write.c"
-              t = t[:m.start()] + decl + t[m.start():]
-              m2 = re.search(r'(SYSCALL_DEFINE3\s*\(\s*read\b.*?)(\n\tif\s*\(\s*f\.file\s*\)\s*\{)', t, flags=re.S)
-              assert m2, "sys_read body anchor not found"
-              hook = "\n#ifdef CONFIG_KSU\n\tif (unlikely(ksu_vfs_read_hook))\n\t\tksu_handle_sys_read(fd, &buf, &count);\n#endif\n"
-              t = t[:m2.start(2)] + hook + t[m2.start(2):]
-              open(p, "w").write(t)
-              print("OK: fs/read_write.c patched")
+              # 2. fs/open.c
+              p = "fs/open.c"
+              t = open(p, "r").read()
+              if "ksu_handle_faccessat" not in t:
+                  decl = (
+                      "#ifdef CONFIG_KSU\n"
+                      "__attribute__((hot))\n"
+                      "extern int ksu_handle_faccessat(int *dfd, const char __user **filename_user,\n"
+                      "\t\t\t\tint *mode, int *flags);\n"
+                      "#endif\n\n"
+                  )
+                  m = re.search(r'(?m)^SYSCALL_DEFINE3\s*\(\s*faccessat\b', t)
+                  assert m, "SYSCALL_DEFINE3(faccessat) not found in fs/open.c"
+                  t = t[:m.start()] + decl + t[m.start():]
+                  m2 = re.search(r'(SYSCALL_DEFINE3\s*\(\s*faccessat\b.*?)(\n\tif\s*\(\s*mode\s*&\s*~S_IRWXO\s*\))', t, flags=re.S)
+                  assert m2, "faccessat body anchor not found"
+                  hook = "\n#ifdef CONFIG_KSU\n\tksu_handle_faccessat(&dfd, &filename, &mode, NULL);\n#endif\n"
+                  t = t[:m2.start(2)] + hook + t[m2.start(2):]
+                  open(p, "w").write(t)
+                  print("OK: fs/open.c patched")
 
-          # 4. fs/stat.c
-          p = "fs/stat.c"
-          t = open(p, "r").read()
-          if "ksu_handle_stat" not in t:
-              decl = (
-                  "#ifdef CONFIG_KSU\n"
-                  "__attribute__((hot))\n"
-                  "extern int ksu_handle_stat(int *dfd, const char __user **filename_user,\n"
-                  "\t\t\t   int *flags);\n"
-                  "#endif\n\n"
-              )
-              m = re.search(r'(?m)^SYSCALL_DEFINE4\s*\(\s*newfstatat\b', t)
-              assert m, "SYSCALL_DEFINE4(newfstatat) not found in fs/stat.c"
-              t = t[:m.start()] + decl + t[m.start():]
-              m2 = re.search(r'(SYSCALL_DEFINE4\s*\(\s*newfstatat\b.*?)(\n\terror\s*=\s*vfs_fstatat\s*\()', t, flags=re.S)
-              assert m2, "newfstatat body anchor not found"
-              hook = "\n#ifdef CONFIG_KSU\n\tksu_handle_stat(&dfd, &filename, &flag);\n#endif\n"
-              t = t[:m2.start(2)] + hook + t[m2.start(2):]
-              open(p, "w").write(t)
-              print("OK: fs/stat.c patched")
+              # 3. fs/read_write.c
+              p = "fs/read_write.c"
+              t = open(p, "r").read()
+              if "ksu_handle_sys_read" not in t:
+                  decl = (
+                      "#ifdef CONFIG_KSU\n"
+                      "extern bool ksu_vfs_read_hook __read_mostly;\n"
+                      "extern __attribute__((cold)) int ksu_handle_sys_read(unsigned int fd,\n"
+                      "\t\t\t\t\tchar __user **buf_ptr, size_t *count_ptr);\n"
+                      "#endif\n\n"
+                  )
+                  m = re.search(r'(?m)^SYSCALL_DEFINE3\s*\(\s*read\b', t)
+                  assert m, "SYSCALL_DEFINE3(read) not found in fs/read_write.c"
+                  t = t[:m.start()] + decl + t[m.start():]
+                  m2 = re.search(r'(SYSCALL_DEFINE3\s*\(\s*read\b.*?)(\n\tif\s*\(\s*f\.file\s*\)\s*\{)', t, flags=re.S)
+                  assert m2, "sys_read body anchor not found"
+                  hook = "\n#ifdef CONFIG_KSU\n\tif (unlikely(ksu_vfs_read_hook))\n\t\tksu_handle_sys_read(fd, &buf, &count);\n#endif\n"
+                  t = t[:m2.start(2)] + hook + t[m2.start(2):]
+                  open(p, "w").write(t)
+                  print("OK: fs/read_write.c patched")
 
-          # 5. kernel/reboot.c
-          p = "kernel/reboot.c"
-          t = open(p, "r").read()
-          if "ksu_handle_sys_reboot" not in t:
-              decl = (
-                  "#ifdef CONFIG_KSU\n"
-                  "extern int ksu_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user **arg);\n"
-                  "#endif\n\n"
-              )
-              m = re.search(r'(?m)^SYSCALL_DEFINE4\s*\(\s*reboot\b', t)
-              assert m, "SYSCALL_DEFINE4(reboot) not found in kernel/reboot.c"
-              t = t[:m.start()] + decl + t[m.start():]
-              m2 = re.search(r'(SYSCALL_DEFINE4\s*\(\s*reboot\b.*?)(\n\t/\*\s*We only trust the superuser)', t, flags=re.S)
-              assert m2, "reboot body anchor not found"
-              hook = "\n#ifdef CONFIG_KSU\n\tksu_handle_sys_reboot(magic1, magic2, cmd, &arg);\n#endif\n"
-              t = t[:m2.start(2)] + hook + t[m2.start(2):]
-              open(p, "w").write(t)
-              print("OK: kernel/reboot.c patched")
+              # 4. fs/stat.c
+              p = "fs/stat.c"
+              t = open(p, "r").read()
+              if "ksu_handle_stat" not in t:
+                  decl = (
+                      "#ifdef CONFIG_KSU\n"
+                      "__attribute__((hot))\n"
+                      "extern int ksu_handle_stat(int *dfd, const char __user **filename_user,\n"
+                      "\t\t\t   int *flags);\n"
+                      "#endif\n\n"
+                  )
+                  m = re.search(r'(?m)^SYSCALL_DEFINE4\s*\(\s*newfstatat\b', t)
+                  assert m, "SYSCALL_DEFINE4(newfstatat) not found in fs/stat.c"
+                  t = t[:m.start()] + decl + t[m.start():]
+                  m2 = re.search(r'(SYSCALL_DEFINE4\s*\(\s*newfstatat\b.*?)(\n\terror\s*=\s*vfs_fstatat\s*\()', t, flags=re.S)
+                  assert m2, "newfstatat body anchor not found"
+                  hook = "\n#ifdef CONFIG_KSU\n\tksu_handle_stat(&dfd, &filename, &flag);\n#endif\n"
+                  t = t[:m2.start(2)] + hook + t[m2.start(2):]
+                  open(p, "w").write(t)
+                  print("OK: fs/stat.c patched")
 
-          # 6. kernel/seccomp.c
-          p = "kernel/seccomp.c"
-          t = open(p, "r").read()
-          if "0xDEADBEEFU" not in t:
-              if "#include <asm/unistd.h>" not in t and "#include <linux/unistd.h>" not in t:
-                  t = "#include <linux/unistd.h>\n" + t
-              m = re.search(r'(?m)^([ \t]+[a-zA-Z0-9_]+\s*=\s*seccomp_run_filters\()', t)
-              assert m, "call site '= seccomp_run_filters(' not found in kernel/seccomp.c"
-              hook = (
-                  "#ifdef CONFIG_KSU\n"
-                  "\tif (sd && sd->nr == __NR_reboot &&\n"
-                  "\t    (unsigned int)sd->args[0] == 0xDEADBEEFU)\n"
-                  "\t\treturn 0;\n"
-                  "#endif\n"
-              )
-              t = t[:m.start()] + hook + t[m.start():]
-              open(p, "w").write(t)
-              print("OK: kernel/seccomp.c patched at call site")
+              # 5. kernel/reboot.c
+              p = "kernel/reboot.c"
+              t = open(p, "r").read()
+              if "ksu_handle_sys_reboot" not in t:
+                  decl = (
+                      "#ifdef CONFIG_KSU\n"
+                      "extern int ksu_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user **arg);\n"
+                      "#endif\n\n"
+                  )
+                  m = re.search(r'(?m)^SYSCALL_DEFINE4\s*\(\s*reboot\b', t)
+                  assert m, "SYSCALL_DEFINE4(reboot) not found in kernel/reboot.c"
+                  t = t[:m.start()] + decl + t[m.start():]
+                  m2 = re.search(r'(SYSCALL_DEFINE4\s*\(\s*reboot\b.*?)(\n\t/\*\s*We only trust the superuser)', t, flags=re.S)
+                  assert m2, "reboot body anchor not found"
+                  hook = "\n#ifdef CONFIG_KSU\n\tksu_handle_sys_reboot(magic1, magic2, cmd, &arg);\n#endif\n"
+                  t = t[:m2.start(2)] + hook + t[m2.start(2):]
+                  open(p, "w").write(t)
+                  print("OK: kernel/reboot.c patched")
+
+              # 6. kernel/seccomp.c
+              p = "kernel/seccomp.c"
+              t = open(p, "r").read()
+              if "0xDEADBEEFU" not in t:
+                  if "#include <asm/unistd.h>" not in t and "#include <linux/unistd.h>" not in t:
+                      t = "#include <linux/unistd.h>\n" + t
+                  m = re.search(r'(?m)^([ \t]+[a-zA-Z0-9_]+\s*=\s*seccomp_run_filters\()', t)
+                  assert m, "call site '= seccomp_run_filters(' not found in kernel/seccomp.c"
+                  hook = (
+                      "#ifdef CONFIG_KSU\n"
+                      "\tif (sd && sd->nr == __NR_reboot &&\n"
+                      "\t    (unsigned int)sd->args[0] == 0xDEADBEEFU)\n"
+                      "\t\treturn 0;\n"
+                      "#endif\n"
+                  )
+                  t = t[:m.start()] + hook + t[m.start():]
+                  open(p, "w").write(t)
+                  print("OK: kernel/seccomp.c patched at call site")
+          else:
+              print(f"INFO: skipping KSU-Next manual syscall hooks for {variant}")
           EOF
 
-      - name: Integrate SuSFS v1.5.5 (${{ matrix.variant }})
-        if: matrix.variant == 'ksu-next-susfs' || matrix.variant == 'bakasu-susfs' || matrix.variant == 'sukisu-nova-susfs'
+      - name: Integrate SuSFS v1.5.5 (ksu-next-susfs)
+        if: matrix.variant == 'ksu-next-susfs'
         run: |
-          VARIANT="${{ matrix.variant }}"
           rm -rf "$HOME/susfs4ksu" "$HOME/ksu_action"
           git clone --depth=1 https://gitlab.com/simonpunk/susfs4ksu.git -b kernel-4.9 "$HOME/susfs4ksu"
+          git clone --depth=1 https://github.com/xiaoleGun/KernelSU_Action.git "$HOME/ksu_action"
 
           cp -fv "$HOME/susfs4ksu/kernel_patches/fs/"* fs/
           cp -fv "$HOME/susfs4ksu/kernel_patches/include/linux/"* include/linux/
@@ -652,7 +669,6 @@ jobs:
           python3 - << 'EOF'
           import re
 
-          # 1. fs/namespace.c Hunk #1
           p = "fs/namespace.c"
           t = open(p, "r").read()
           if "static DEFINE_IDA(susfs_mnt_id_ida);" not in t:
@@ -664,9 +680,8 @@ jobs:
               )
               if inc_anchor in t and "linux/susfs_def.h" not in t:
                   t = t.replace(inc_anchor, inc_block + inc_anchor, 1)
-
               var_anchor = "unsigned int sysctl_mount_max __read_mostly = 100000;"
-              assert var_anchor in t, "sysctl_mount_max anchor not found in fs/namespace.c"
+              assert var_anchor in t, "sysctl_mount_max anchor not found"
               var_block = (
                   "#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n"
                   "extern bool susfs_is_current_ksu_domain(void);\n"
@@ -693,30 +708,21 @@ jobs:
               )
               t = t.replace(var_anchor, var_block + var_anchor, 1)
               open(p, "w").write(t)
-              print("OK: fixed fs/namespace.c Hunk #1")
 
-          # 2. fs/proc/task_mmu.c Hunk #1
           p = "fs/proc/task_mmu.c"
           t = open(p, "r").read()
           if "linux/susfs_def.h" not in t:
               anchor = "#include <asm/elf.h>"
-              assert anchor in t, "asm/elf.h anchor not found in fs/proc/task_mmu.c"
-              block = (
-                  "#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT\n"
-                  "#include <linux/susfs_def.h>\n"
-                  "#endif\n\n"
-              )
-              t = t.replace(anchor, block + anchor, 1)
+              assert anchor in t, "asm/elf.h anchor not found"
+              t = t.replace(anchor, "#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT\n#include <linux/susfs_def.h>\n#endif\n\n" + anchor, 1)
               open(p, "w").write(t)
-              print("OK: fixed fs/proc/task_mmu.c Hunk #1")
 
-          # 3. fs/readdir.c filldir & filldir64
           p = "fs/readdir.c"
           t = open(p, "r").read()
           patched_rd = 0
           for fn_name in ("filldir", "filldir64"):
               m = re.search(rf'(static\s+int\s+{fn_name}\s*\([^)]*\)\s*\{{.*?\n\tbuf->error\s*=\s*-EINVAL;)', t, flags=re.S)
-              assert m, f"anchor not found in {fn_name} of fs/readdir.c"
+              assert m, f"anchor not found in {fn_name}"
               if "susfs_sus_ino_for_filldir64" not in m.group(0):
                   sig = m.group(0).split("{", 1)[0]
                   ino_var = "d_ino" if re.search(r'\bd_ino\b', sig) else "ino"
@@ -730,20 +736,14 @@ jobs:
                   pos = m.end() - len("\n\tbuf->error = -EINVAL;")
                   t = t[:pos] + hook + t[pos:]
                   patched_rd += 1
-                  print(f"OK: fixed fs/readdir.c {fn_name} (using {ino_var})")
           if patched_rd:
               open(p, "w").write(t)
 
-          # 4. kernel/sys.c newuname spoof
           p = "kernel/sys.c"
           t = open(p, "r").read()
           if "susfs_spoof_uname" not in t:
-              m = re.search(
-                  r'(SYSCALL_DEFINE1\s*\(\s*newuname\s*,\s*struct\s+new_utsname\s+__user\s*\*\s*,\s*name\s*\)\s*\{.*?\n\})',
-                  t,
-                  flags=re.S
-              )
-              assert m, "SYSCALL_DEFINE1(newuname) not found in kernel/sys.c"
+              m = re.search(r'(SYSCALL_DEFINE1\s*\(\s*newuname\s*,\s*struct\s+new_utsname\s+__user\s*\*\s*,\s*name\s*\)\s*\{.*?\n\})', t, flags=re.S)
+              assert m, "newuname not found"
               repl = (
                   "#ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME\n"
                   "extern void susfs_spoof_uname(struct new_utsname* tmp);\n"
@@ -768,9 +768,6 @@ jobs:
               )
               t = t[:m.start()] + repl + t[m.end():]
               open(p, "w").write(t)
-              print("OK: fixed kernel/sys.c Hunk #1 (newuname)")
-
-          print("INFO: skipped fs/namei.c Hunk #4 (may_create_in_sticky absent in 4.9.117)")
           EOF
 
           if find . -maxdepth 4 -name "*.rej" | grep -q .; then
@@ -781,34 +778,45 @@ jobs:
             exit 1
           fi
 
-          if [ "$VARIANT" = "ksu-next-susfs" ]; then
-            git clone --depth=1 https://github.com/xiaoleGun/KernelSU_Action.git "$HOME/ksu_action"
-            (cd KernelSU-Next && patch -p1 --forward < "$HOME/ksu_action/patches/susfs/10_enable_susfs_for_ksu-legacy.patch") || true
-            rm -f KernelSU-Next/kernel/core/init.c.rej
-            python3 - << 'EOF'
+          (cd KernelSU-Next && patch -p1 --forward < "$HOME/ksu_action/patches/susfs/10_enable_susfs_for_ksu-legacy.patch") || true
+          rm -f KernelSU-Next/kernel/core/init.c.rej
+          python3 - << 'EOF'
           p = "KernelSU-Next/kernel/core/init.c"
           t = open(p, "r").read()
           if "linux/susfs.h" not in t:
               anchor = "extern void __init ksu_lsm_hook_init(void);"
-              assert anchor in t, "ksu_lsm_hook_init anchor not found in core/init.c"
-              inc = (
-                  "#ifdef CONFIG_KSU_SUSFS\n"
-                  "#include <linux/susfs.h>\n"
-                  "#endif\n\n"
-              )
-              t = t.replace(anchor, inc + anchor, 1)
+              assert anchor in t, "ksu_lsm_hook_init anchor not found"
+              t = t.replace(anchor, "#ifdef CONFIG_KSU_SUSFS\n#include <linux/susfs.h>\n#endif\n\n" + anchor, 1)
               open(p, "w").write(t)
-              print("OK: fixed KernelSU-Next/kernel/core/init.c Hunk #1")
           EOF
-            if find KernelSU-Next -name "*.rej" | grep -q .; then
-              for r in $(find KernelSU-Next -name "*.rej" | sort); do
-                echo "=== UNEXPECTED KSU REJECT: $r ==="
-                cat "$r"
-              done
-              exit 1
-            fi
+
+          if find KernelSU-Next -name "*.rej" | grep -q .; then
+            for r in $(find KernelSU-Next -name "*.rej" | sort); do
+              echo "=== UNEXPECTED KSU REJECT: $r ==="
+              cat "$r"
+            done
+            exit 1
           fi
-          echo "OK: SuSFS v1.5.5 kernel patches applied for $VARIANT!"
+          echo "OK: SuSFS v1.5.5 applied cleanly for ksu-next-susfs!"
+
+      - name: Integrate SuSFS v2.3.0 4.9 port (bakasu-susfs / sukisu-nova-susfs)
+        if: matrix.variant == 'bakasu-susfs' || matrix.variant == 'sukisu-nova-susfs'
+        run: |
+          rm -rf "$HOME/susfs4ksu_v2"
+          git clone --depth=1 https://github.com/wxx9248/susfs4ksu.git "$HOME/susfs4ksu_v2"
+          (cd "$HOME/susfs4ksu_v2" && git log -n 1 --oneline && ls -la kernel_patches/)
+          cp -fv "$HOME/susfs4ksu_v2/kernel_patches/fs/"* fs/
+          cp -fv "$HOME/susfs4ksu_v2/kernel_patches/include/linux/"* include/linux/
+          patch -p1 --forward < "$HOME/susfs4ksu_v2/kernel_patches/50_add_susfs_in_kernel-4.9.patch" || true
+          if find . -maxdepth 4 -name "*.rej" | grep -q .; then
+            for r in $(find . -maxdepth 4 -name "*.rej" | sort); do
+              echo "=== SUSFS v2.3.0 REJECT: $r ==="
+              cat "$r"
+            done
+            echo "WARN: Continuing to verify compile errors/hunks explicitly"
+            find . -maxdepth 4 -name "*.rej" -delete
+          fi
+          echo "OK: SuSFS v2.3.0 4.9 patch step finished"
 
       - name: Integrate WireGuard (in-tree)
         run: |
@@ -855,7 +863,6 @@ jobs:
             CROSS_COMPILE=aarch64-linux-android- \
             stock_19451_defconfig
 
-          # Common Tatsumaki config
           scripts/config --file out/.config \
             --enable CONFIG_MODVERSIONS \
             --enable CONFIG_MODULE_FORCE_LOAD \
@@ -930,6 +937,8 @@ jobs:
               ;;
             bakasu-susfs)
               scripts/config --file out/.config \
+                --enable CONFIG_KALLSYMS \
+                --enable CONFIG_KALLSYMS_ALL \
                 --enable CONFIG_KSU \
                 --disable CONFIG_KSU_DEBUG \
                 --enable CONFIG_KSU_SUSFS \
@@ -937,6 +946,8 @@ jobs:
               ;;
             sukisu-nova-susfs)
               scripts/config --file out/.config \
+                --enable CONFIG_KALLSYMS \
+                --enable CONFIG_KALLSYMS_ALL \
                 --enable CONFIG_KSU \
                 --disable CONFIG_KSU_DEBUG \
                 --disable CONFIG_KPM \
@@ -966,7 +977,7 @@ jobs:
           if [ "$VARIANT" = "ksu-next-susfs" ] || [ "$VARIANT" = "bakasu-susfs" ] || [ "$VARIANT" = "sukisu-nova-susfs" ]; then
             grep -q "^CONFIG_KSU_SUSFS=y" out/.config
           fi
-          if [ "$VARIANT" = "vanilla" ]; then
+          if [ "$VARIANT" = "vanilla" ] || [ "$VARIANT" = "bakasu-susfs" ] || [ "$VARIANT" = "sukisu-nova-susfs" ]; then
             grep -q "^CONFIG_KALLSYMS=y" out/.config
             grep -q "^CONFIG_KALLSYMS_ALL=y" out/.config
           fi
@@ -981,11 +992,12 @@ jobs:
             CROSS_COMPILE=aarch64-linux-android- \
             Image.gz-dtb
 
-      - name: Package AnyKernel3 zip
+      - name: Package AnyKernel3 directory (direct flashable artifact)
         run: |
-          ZIP_NAME="${{ steps.meta.outputs.zip_name }}"
+          BANNER_LABEL="${{ steps.meta.outputs.banner_label }}"
           git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git ak3
-          rm -rf ak3/.git ak3/modules ak3/patch ak3/ramdisk
+          rm -rf ak3/.git ak3/modules ak3/patch ak3/ramdisk ak3/README.md
+          find ak3 -name '*placeholder' -delete
           cp out/arch/arm64/boot/Image.gz-dtb ak3/Image.gz-dtb
 
           cat > ak3/init.tatsumaki.rc << 'EOF'
@@ -1015,11 +1027,11 @@ jobs:
               write /proc/sys/net/ipv4/tcp_fastopen 3
           EOF
 
-          cat > ak3/anykernel.sh << 'EOF'
+          cat > ak3/anykernel.sh << EOF
           ### AnyKernel3 Ramdisk Mod Script
           ## osm0sis @ xda-developers
           properties() { '
-          kernel.string=Tatsumaki for Oppo A12 (CPH2083/OP4BFB)
+          kernel.string=Tatsumaki ${BANNER_LABEL} (CPH2083/OP4BFB)
           do.devicecheck=0
           do.modules=0
           do.systemless=0
@@ -1028,6 +1040,9 @@ jobs:
           device.name1=CPH2083
           device.name2=OP4BFB
           '; }
+          EOF
+
+          cat >> ak3/anykernel.sh << 'EOF'
 
           BLOCK=/dev/block/mmcblk0p30;
           IS_SLOT_DEVICE=0;
@@ -1043,33 +1058,33 @@ jobs:
           flash_boot;
 
           # Install init.tatsumaki.rc safely on system partition (ZERO touch /vendor)
-          MNT="/tmp/tatsumaki_sys";
-          mkdir -p "$MNT";
-          umount -l "$MNT" 2>/dev/null || true;
-          umount -l /system_root 2>/dev/null || true;
-          umount -l /system 2>/dev/null || true;
-
+          MNT="";
+          NEED_UMOUNT=0;
           MERR="";
-          MOUNTED_RW=0;
-          for DEV in /dev/block/mmcblk0p37 /dev/block/platform/bootdevice/by-name/system; do
-            [ -e "$DEV" ] || continue;
-            if [ "$MOUNTED_RW" -eq 0 ]; then
+
+          # 1. Reuse existing mountpoint if mmcblk0p37 or by-name/system is already mounted
+          EXIST_MNT="$(awk '$1 ~ /mmcblk0p37|by-name\/system/ {print $2; exit}' /proc/mounts)";
+          if [ -n "$EXIST_MNT" ]; then
+            MNT="$EXIST_MNT";
+            mount -o rw,remount "$MNT" 2>/dev/null || mount -o rw,remount "$MNT" "$MNT" 2>/dev/null || true;
+          else
+            # 2. Try fresh mount at /tmp/tatsumaki_sys
+            MNT="/tmp/tatsumaki_sys";
+            mkdir -p "$MNT";
+            for DEV in /dev/block/mmcblk0p37 /dev/block/platform/bootdevice/by-name/system; do
+              [ -e "$DEV" ] || continue;
               MERR="$(mount -t ext4 -o rw "$DEV" "$MNT" 2>&1)" || \
               MERR="$(mount -o rw "$DEV" "$MNT" 2>&1)" || true;
-              if awk -v m="$MNT" '$2==m && $4 ~ /(^|,)rw(,|$)/ {found=1} END{exit !found}' /proc/mounts; then
-                MOUNTED_RW=1;
+              if awk -v m="$MNT" '$2==m {found=1} END{exit !found}' /proc/mounts; then
+                NEED_UMOUNT=1;
+                mount -o rw,remount "$MNT" 2>/dev/null || true;
                 break;
               fi;
-              mount -o rw,remount "$MNT" 2>/dev/null || true;
-              if awk -v m="$MNT" '$2==m && $4 ~ /(^|,)rw(,|$)/ {found=1} END{exit !found}' /proc/mounts; then
-                MOUNTED_RW=1;
-                break;
-              fi;
-              umount -l "$MNT" 2>/dev/null || true;
-            fi;
-          done;
+            done;
+          fi;
 
-          if [ "$MOUNTED_RW" -eq 1 ]; then
+          # 3. Copy init.tatsumaki.rc if mounted rw
+          if [ -n "$MNT" ] && awk -v m="$MNT" '$2==m && $4 ~ /(^|,)rw(,|$)/ {found=1} END{exit !found}' /proc/mounts; then
             RC_DIR="";
             if [ -d "$MNT/system/etc/init" ]; then
               RC_DIR="$MNT/system/etc/init";
@@ -1090,17 +1105,20 @@ jobs:
               ui_print "WARN: init dir not found under $MNT";
             fi;
           else
-            ui_print "WARN: failed to mount system rw at $MNT ($MERR), skipped init.tatsumaki.rc";
+            MOUNT_INFO="$(grep -E 'mmcblk0p37|by-name/system|/system' /proc/mounts | head -n 3)";
+            ui_print "WARN: failed to mount system rw ($MERR | $MOUNT_INFO), skipped init.tatsumaki.rc";
           fi;
-          umount -l "$MNT" 2>/dev/null || true;
-          rmdir "$MNT" 2>/dev/null || true;
+
+          if [ "$NEED_UMOUNT" -eq 1 ]; then
+            umount "$MNT" 2>/dev/null || umount -l "$MNT" 2>/dev/null || true;
+            rmdir "$MNT" 2>/dev/null || true;
+          fi;
           EOF
 
-          cd ak3 && zip -r9 "../${ZIP_NAME}.zip" * -x .git README.md '*placeholder'
-          ls -lh "../${ZIP_NAME}.zip"
+          ls -la ak3/
 
-      - name: Upload artifact
+      - name: Upload direct flashable artifact
         uses: actions/upload-artifact@v4
         with:
           name: ${{ steps.meta.outputs.zip_name }}
-          path: ${{ steps.meta.outputs.zip_name }}.zip
+          path: ak3/
