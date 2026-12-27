@@ -1,4 +1,4 @@
-name: Build Tatsumaki-KSU-Next v1.1 (CPH2083)
+name: Build Tatsumaki (CPH2083)
 
 on:
   workflow_dispatch:
@@ -217,7 +217,7 @@ jobs:
           print("OK! touchpanel_common_driver.c DT2W resume fix applied")
           EOF
 
-      - name: Integrate KernelSU-Next (legacy + 4.9 compat + native kernel_read/write + seccomp bypass)
+      - name: Integrate KernelSU-Next (legacy + 4.9 compat + native kernel_read_write + seccomp bypass)
         run: |
           if [ ! -f include/linux/overflow.h ]; then
             cat > include/linux/overflow.h << 'EOF'
@@ -538,7 +538,7 @@ jobs:
               open(p, "w").write(t)
               print("OK: kernel/reboot.c patched")
 
-          # 6. kernel/seccomp.c — allow KernelSU-Next reboot supercall magic (0xDEADBEEF) through seccomp on Linux 4.9
+          # 6. kernel/seccomp.c
           p = "kernel/seccomp.c"
           t = open(p, "r").read()
           if "0xDEADBEEFU" not in t:
@@ -558,31 +558,148 @@ jobs:
               print("OK: kernel/seccomp.c patched at call site")
           EOF
 
-      - name: Integrate SuSFS (kernel-4.9 + KernelSU_Action legacy patch)
+      - name: Integrate SuSFS v1.5.5
         run: |
+          rm -rf "$HOME/susfs4ksu" "$HOME/ksu_action"
           git clone --depth=1 https://gitlab.com/simonpunk/susfs4ksu.git -b kernel-4.9 "$HOME/susfs4ksu"
           git clone --depth=1 https://github.com/xiaoleGun/KernelSU_Action.git "$HOME/ksu_action"
 
-          echo "=== SUSFS VERSION CHECK ==="
-          grep -E "SUSFS_VERSION" "$HOME/susfs4ksu/kernel_patches/include/linux/susfs.h" || true
-          grep -nE "SUSFS_VERSION|1\.5\." "$HOME/ksu_action/patches/susfs/10_enable_susfs_for_ksu-legacy.patch" | head -n 10 || true
-
-          echo "=== COPY SUSFS FILES ==="
           cp -fv "$HOME/susfs4ksu/kernel_patches/fs/"* fs/
           cp -fv "$HOME/susfs4ksu/kernel_patches/include/linux/"* include/linux/
 
-          echo "=== APPLY KERNEL PATCH (PRINT ANY REJECTS) ==="
           patch -p1 --forward < "$HOME/susfs4ksu/kernel_patches/50_add_susfs_in_kernel-4.9.patch" || true
+          rm -f fs/namei.c.rej fs/namespace.c.rej fs/proc/task_mmu.c.rej fs/readdir.c.rej kernel/sys.c.rej
+
+          python3 - << 'EOF'
+          import re
+
+          # 1. fs/namespace.c Hunk #1 (shifted by VENDOR_EDIT)
+          p = "fs/namespace.c"
+          t = open(p, "r").read()
+          if "susfs_mnt_id_ida" not in t:
+              inc_anchor = '#include "internal.h"\n'
+              inc_block = (
+                  '#if defined(CONFIG_KSU_SUSFS_SUS_MOUNT) || defined(CONFIG_KSU_SUSFS_TRY_UMOUNT)\n'
+                  '#include <linux/susfs_def.h>\n'
+                  '#endif\n'
+              )
+              if inc_anchor in t and "linux/susfs_def.h" not in t:
+                  t = t.replace(inc_anchor, inc_block + inc_anchor, 1)
+
+              var_anchor = "unsigned int sysctl_mount_max __read_mostly = 100000;"
+              assert var_anchor in t, "sysctl_mount_max anchor not found in fs/namespace.c"
+              var_block = (
+                  "#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n"
+                  "extern bool susfs_is_current_ksu_domain(void);\n"
+                  "extern bool susfs_is_current_zygote_domain(void);\n\n"
+                  "static DEFINE_IDA(susfs_mnt_id_ida);\n"
+                  "static DEFINE_IDA(susfs_mnt_group_ida);\n"
+                  "static int susfs_mnt_id_start = DEFAULT_SUS_MNT_ID;\n"
+                  "static int susfs_mnt_group_start = DEFAULT_SUS_MNT_GROUP_ID;\n\n"
+                  "#define CL_ZYGOTE_COPY_MNT_NS BIT(24) /* used by copy_mnt_ns() */\n"
+                  "#define CL_COPY_MNT_NS BIT(25) /* used by copy_mnt_ns() */\n"
+                  "#endif\n\n"
+                  "#ifdef CONFIG_KSU_SUSFS_AUTO_ADD_SUS_KSU_DEFAULT_MOUNT\n"
+                  "extern void susfs_auto_add_sus_ksu_default_mount(const char __user *to_pathname);\n"
+                  "bool susfs_is_auto_add_sus_ksu_default_mount_enabled = true;\n"
+                  "#endif\n"
+                  "#ifdef CONFIG_KSU_SUSFS_AUTO_ADD_SUS_BIND_MOUNT\n"
+                  "extern int susfs_auto_add_sus_bind_mount(const char *pathname, struct path *path_target);\n"
+                  "bool susfs_is_auto_add_sus_bind_mount_enabled = true;\n"
+                  "#endif\n"
+                  "#ifdef CONFIG_KSU_SUSFS_AUTO_ADD_TRY_UMOUNT_FOR_BIND_MOUNT\n"
+                  "extern void susfs_auto_add_try_umount_for_bind_mount(struct path *path);\n"
+                  "bool susfs_is_auto_add_try_umount_for_bind_mount_enabled = true;\n"
+                  "#endif\n\n"
+              )
+              t = t.replace(var_anchor, var_block + var_anchor, 1)
+              open(p, "w").write(t)
+              print("OK: fixed fs/namespace.c Hunk #1")
+
+          # 2. fs/proc/task_mmu.c Hunk #1 (shifted by CONFIG_PROCESS_RECLAIM)
+          p = "fs/proc/task_mmu.c"
+          t = open(p, "r").read()
+          if "linux/susfs_def.h" not in t:
+              anchor = "#include <asm/elf.h>"
+              assert anchor in t, "asm/elf.h anchor not found in fs/proc/task_mmu.c"
+              block = (
+                  "#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT\n"
+                  "#include <linux/susfs_def.h>\n"
+                  "#endif\n\n"
+              )
+              t = t.replace(anchor, block + anchor, 1)
+              open(p, "w").write(t)
+              print("OK: fixed fs/proc/task_mmu.c Hunk #1")
+
+          # 3. fs/readdir.c Hunk #2 & #3 (4.9.117 has no verify_dirent_name)
+          p = "fs/readdir.c"
+          t = open(p, "r").read()
+          if "susfs_sus_ino_for_filldir64" not in t:
+              for fn_name in ("filldir", "filldir64"):
+                  m = re.search(rf'(static\s+int\s+{fn_name}\s*\([^)]*\)\s*\{{.*?\n\tbuf->error\s*=\s*-EINVAL;)', t, flags=re.S)
+                  assert m, f"anchor not found in {fn_name} of fs/readdir.c"
+                  sig = m.group(0).split("{", 1)[0]
+                  ino_var = "d_ino" if re.search(r'\bd_ino\b', sig) else "ino"
+                  hook = (
+                      "\n#ifdef CONFIG_KSU_SUSFS_SUS_PATH\n"
+                      f"\tif (likely(current->susfs_task_state & TASK_STRUCT_NON_ROOT_USER_APP_PROC) && susfs_sus_ino_for_filldir64({ino_var})) {{\n"
+                      "\t\treturn 0;\n"
+                      "\t}\n"
+                      "#endif"
+                  )
+                  pos = m.end() - len("\n\tbuf->error = -EINVAL;")
+                  t = t[:pos] + hook + t[pos:]
+                  print(f"OK: fixed fs/readdir.c {fn_name} (using {ino_var})")
+              open(p, "w").write(t)
+
+          # 4. kernel/sys.c Hunk #1 (newuname spoof)
+          p = "kernel/sys.c"
+          t = open(p, "r").read()
+          if "susfs_spoof_uname" not in t:
+              m = re.search(
+                  r'(SYSCALL_DEFINE1\s*\(\s*newuname\s*,\s*struct\s+new_utsname\s+__user\s*\*\s*,\s*name\s*\)\s*\{.*?\n\})',
+                  t,
+                  flags=re.S
+              )
+              assert m, "SYSCALL_DEFINE1(newuname) not found in kernel/sys.c"
+              repl = (
+                  "#ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME\n"
+                  "extern void susfs_spoof_uname(struct new_utsname* tmp);\n"
+                  "#endif\n"
+                  "SYSCALL_DEFINE1(newuname, struct new_utsname __user *, name)\n"
+                  "{\n"
+                  "\tstruct new_utsname tmp;\n\n"
+                  "\tdown_read(&uts_sem);\n"
+                  "\tmemcpy(&tmp, utsname(), sizeof(tmp));\n"
+                  "#ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME\n"
+                  "\tsusfs_spoof_uname(&tmp);\n"
+                  "#endif\n"
+                  "\tup_read(&uts_sem);\n"
+                  "\tif (copy_to_user(name, &tmp, sizeof(tmp)))\n"
+                  "\t\treturn -EFAULT;\n\n"
+                  "\tif (override_release(name->release, sizeof(name->release)))\n"
+                  "\t\treturn -EFAULT;\n"
+                  "\tif (override_architecture(name))\n"
+                  "\t\treturn -EFAULT;\n"
+                  "\treturn 0;\n"
+                  "}"
+              )
+              t = t[:m.start()] + repl + t[m.end():]
+              open(p, "w").write(t)
+              print("OK: fixed kernel/sys.c Hunk #1 (newuname)")
+
+          # 5. fs/namei.c Hunk #4 (may_create_in_sticky absent in 4.9.117)
+          print("INFO: skipped fs/namei.c Hunk #4 (may_create_in_sticky absent in 4.9.117)")
+          EOF
+
           if find . -name "*.rej" | grep -q .; then
             for r in $(find . -name "*.rej" | sort); do
-              echo "=== KERNEL REJECT: $r ==="
+              echo "=== UNEXPECTED KERNEL REJECT: $r ==="
               cat "$r"
             done
-            echo "ERROR: Kernel patch had rejects above — stopping so we can fix exact hunks."
             exit 1
           fi
 
-          echo "=== APPLY KSU-LEGACY SUSFS PATCH (PRINT ANY REJECTS) ==="
           (cd KernelSU-Next && patch -p1 --forward < "$HOME/ksu_action/patches/susfs/10_enable_susfs_for_ksu-legacy.patch") || true
           if find KernelSU-Next -name "*.rej" | grep -q .; then
             for r in $(find KernelSU-Next -name "*.rej" | sort); do
@@ -594,9 +711,9 @@ jobs:
             echo "ERROR: KSU patch had rejects above — stopping so we can fix exact hunks."
             exit 1
           fi
-          echo "OK: SuSFS kernel + KSU patches applied cleanly!"
+          echo "OK: SuSFS v1.5.5 kernel + KSU patches applied cleanly!"
 
-      - name: Integrate WireGuard (wireguard-linux-compat)
+      - name: Integrate WireGuard (in-tree)
         run: |
           if [ ! -f net/wireguard/Kconfig ]; then
             rm -rf "$HOME/wg"
@@ -608,7 +725,7 @@ jobs:
             echo "OK: WireGuard already present"
           fi
 
-      - name: Apply safe Tatsumaki v1.1 kernel-source tuning defaults
+      - name: Apply kernel-source default tuning (VM + I/O)
         run: |
           python3 - << 'EOF'
           import re
@@ -629,8 +746,9 @@ jobs:
           patch_file("include/linux/mm.h", r'(#define\s+VM_MAX_READAHEAD\s+)128\b', r'\g<1>256', "VM_MAX_READAHEAD=256")
           EOF
 
-      - name: Configure Tatsumaki-KSU-Next
+      - name: Configure defconfig
         run: |
+          touch .scmversion
           export PATH="$HOME/toolchain/clang/bin:$HOME/toolchain/gcc64/bin:$PATH"
           export ARCH=arm64
           export SUBARCH=arm64
@@ -643,7 +761,6 @@ jobs:
             --disable CONFIG_KSU_DEBUG \
             --disable CONFIG_KSU_KPROBE_HOOKS \
             --enable CONFIG_KSU_SUSFS \
-            --enable CONFIG_KSU_SUSFS_HAS_MAGIC_MOUNT \
             --enable CONFIG_KSU_SUSFS_SUS_PATH \
             --enable CONFIG_KSU_SUSFS_SUS_MOUNT \
             --enable CONFIG_KSU_SUSFS_AUTO_ADD_SUS_KSU_DEFAULT_MOUNT \
@@ -653,11 +770,11 @@ jobs:
             --enable CONFIG_KSU_SUSFS_TRY_UMOUNT \
             --enable CONFIG_KSU_SUSFS_AUTO_ADD_TRY_UMOUNT_FOR_BIND_MOUNT \
             --enable CONFIG_KSU_SUSFS_SPOOF_UNAME \
+            --enable CONFIG_KSU_SUSFS_ENABLE_LOG \
             --enable CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS \
             --enable CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG \
             --enable CONFIG_KSU_SUSFS_OPEN_REDIRECT \
-            --disable CONFIG_KSU_SUSFS_ENABLE_LOG \
-            --disable CONFIG_KSU_SUSFS_SUS_SU \
+            --enable CONFIG_KSU_SUSFS_SUS_SU \
             --enable CONFIG_MODVERSIONS \
             --enable CONFIG_MODULE_FORCE_LOAD \
             --set-str CONFIG_LOCALVERSION "-Tatsumaki" \
@@ -706,12 +823,13 @@ jobs:
             CROSS_COMPILE=aarch64-linux-android- \
             olddefconfig
           echo "=== FINAL CONFIG CHECK ==="
-          grep -E "CONFIG_LOCALVERSION=|CONFIG_KSU|CONFIG_MODVERSIONS|CONFIG_MODULE_FORCE_LOAD|CONFIG_WIREGUARD|CONFIG_CPU_FREQ_GOV_|CONFIG_TCP_CONG_BBR|CONFIG_DEFAULT_TCP_CONG|CONFIG_NET_SCH_FQ|CONFIG_CRYPTO_LZ4|CONFIG_CRYPTO_ZSTD|CONFIG_NTFS_FS|CONFIG_EXFAT_FS|CONFIG_USB_RTL8152" out/.config || true
+          grep -E "CONFIG_LOCALVERSION=|CONFIG_KSU|CONFIG_MODVERSIONS|CONFIG_MODULE_FORCE_LOAD|CONFIG_WIREGUARD|CONFIG_CPU_FREQ_GOV_SCHEDUTIL|CONFIG_TCP_CONG_BBR|CONFIG_DEFAULT_TCP_CONG|CONFIG_NET_SCH_FQ|CONFIG_CRYPTO_LZ4|CONFIG_CRYPTO_ZSTD|CONFIG_DEFAULT_DEADLINE|CONFIG_NTFS_FS|CONFIG_EXFAT_FS|CONFIG_USB_RTL8152" out/.config || true
           grep -q "^CONFIG_KSU=y" out/.config
+          grep -q "^CONFIG_KSU_SUSFS=y" out/.config
           grep -q "^CONFIG_MODVERSIONS=y" out/.config
           grep -q "^CONFIG_MODULE_FORCE_LOAD=y" out/.config
 
-      - name: Compile Tatsumaki-KSU-Next Kernel
+      - name: Build kernel (Image.gz-dtb)
         run: |
           export PATH="$HOME/toolchain/clang/bin:$HOME/toolchain/gcc64/bin:$PATH"
           export ARCH=arm64
@@ -721,35 +839,47 @@ jobs:
             CROSS_COMPILE=aarch64-linux-android- \
             Image.gz-dtb
 
-      - name: Package AnyKernel3 ZIP (boot + verified /system/etc/init/init.tatsumaki.rc, zero touch /vendor)
+      - name: Package AnyKernel3 zip
         run: |
           git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git ak3
           rm -rf ak3/.git ak3/modules ak3/patch ak3/ramdisk
           cp out/arch/arm64/boot/Image.gz-dtb ak3/Image.gz-dtb
+
           cat > ak3/init.tatsumaki.rc << 'EOF'
           on property:sys.boot_completed=1
+              # CPU governor
               write /sys/devices/system/cpu/cpufreq/policy0/scaling_governor schedplus
               write /sys/devices/system/cpu/cpufreq/policy4/scaling_governor schedplus
+
+              # VM (2GB RAM safe defaults)
               write /proc/sys/vm/page-cluster 0
               write /proc/sys/vm/swappiness 100
               write /proc/sys/vm/vfs_cache_pressure 100
               write /proc/sys/vm/dirty_ratio 15
               write /proc/sys/vm/dirty_background_ratio 5
+
+              # I/O (eMMC + zram)
               write /sys/block/mmcblk0/queue/scheduler deadline
               write /sys/block/mmcblk0/queue/read_ahead_kb 256
               write /sys/block/mmcblk0/queue/iostats 0
               write /sys/block/mmcblk0/queue/add_random 0
               write /sys/block/zram0/queue/iostats 0
               write /sys/block/zram0/queue/add_random 0
+              write /sys/block/dm-0/queue/read_ahead_kb 256
+              write /sys/block/dm-1/queue/read_ahead_kb 256
+              write /sys/block/dm-2/queue/read_ahead_kb 256
+
+              # Network
               write /proc/sys/net/core/default_qdisc fq
               write /proc/sys/net/ipv4/tcp_congestion_control bbr
               write /proc/sys/net/ipv4/tcp_fastopen 3
           EOF
+
           cat > ak3/anykernel.sh << 'EOF'
           ### AnyKernel3 Ramdisk Mod Script
           ## osm0sis @ xda-developers
           properties() { '
-          kernel.string=Tatsumaki-KSU-Next v1.1 (SuSFS) for Oppo A12 (CPH2083/OP4BFB)
+          kernel.string=Tatsumaki for Oppo A12 (CPH2083/OP4BFB)
           do.devicecheck=0
           do.modules=0
           do.systemless=0
@@ -772,38 +902,38 @@ jobs:
           split_boot;
           flash_boot;
 
-          # Verified /system/etc/init/init.tatsumaki.rc install (ZERO touch /vendor)
-          umount /system_root 2>/dev/null;
-          umount /system 2>/dev/null;
-          umount /tmp/tatsu_sys 2>/dev/null;
-          mkdir -p /tmp/tatsu_sys;
-          if mount -t ext4 -o rw /dev/block/mmcblk0p37 /tmp/tatsu_sys 2>/dev/null && grep -q " /tmp/tatsu_sys " /proc/mounts; then
-            TARGET="";
-            [ -d /tmp/tatsu_sys/system/etc/init ] && TARGET="/tmp/tatsu_sys/system/etc/init";
-            [ -z "$TARGET" ] && [ -d /tmp/tatsu_sys/etc/init ] && TARGET="/tmp/tatsu_sys/etc/init";
-            if [ -n "$TARGET" ]; then
-              cp -f "$home/init.tatsumaki.rc" "$TARGET/init.tatsumaki.rc";
-              chmod 0644 "$TARGET/init.tatsumaki.rc";
-              chcon u:object_r:system_file:s0 "$TARGET/init.tatsumaki.rc" 2>/dev/null || true;
-              sync;
-              if [ -s "$TARGET/init.tatsumaki.rc" ]; then
-                ui_print "OK: Installed $TARGET/init.tatsumaki.rc";
-              else
-                ui_print "WARN: Copy init.tatsumaki.rc failed";
-              fi;
+          # Install /system/etc/init/init.tatsumaki.rc safely on mmcblk0p37 (ZERO touch /vendor)
+          SYS_DEV="/dev/block/mmcblk0p37";
+          MNT="/tmp/tatsumaki_sys";
+          mkdir -p "$MNT";
+          umount "$MNT" 2>/dev/null || true;
+          mount -o rw "$SYS_DEV" "$MNT" 2>/dev/null || mount -t ext4 -o rw "$SYS_DEV" "$MNT" 2>/dev/null || true;
+          if grep -q "$SYS_DEV $MNT" /proc/mounts && [ -d "$MNT/system/etc/init" ]; then
+            cp -f "$home/init.tatsumaki.rc" "$MNT/system/etc/init/init.tatsumaki.rc";
+            chmod 0644 "$MNT/system/etc/init/init.tatsumaki.rc";
+            chcon u:object_r:system_file:s0 "$MNT/system/etc/init/init.tatsumaki.rc" 2>/dev/null || true;
+            sync;
+            if [ -s "$MNT/system/etc/init/init.tatsumaki.rc" ]; then
+              ui_print "OK: Installed $MNT/system/etc/init/init.tatsumaki.rc";
             else
-              ui_print "WARN: etc/init not found in /dev/block/mmcblk0p37";
+              ui_print "WARN: init.tatsumaki.rc copy verification failed";
             fi;
-            umount /tmp/tatsu_sys 2>/dev/null;
           else
-            ui_print "WARN: /dev/block/mmcblk0p37 could not mount rw, skipped init.tatsumaki.rc";
+            ui_print "WARN: failed to mount $SYS_DEV rw at $MNT, skipped init.tatsumaki.rc";
           fi;
+          umount "$MNT" 2>/dev/null || true;
+          rmdir "$MNT" 2>/dev/null || true;
           EOF
-          cd ak3 && zip -r9 ../Tatsumaki-KSU-Next-v1.1-CPH2083.zip * -x .git README.md '*placeholder'
-          ls -lh ../Tatsumaki-KSU-Next-v1.1-CPH2083.zip
 
-      - name: Upload Kernel Artifact
+          cd ak3 && zip -r9 ../Tatsumaki-KSU-Next-SUSFS-CPH2083.zip * -x .git README.md '*placeholder'
+          ls -lh ../Tatsumaki-KSU-Next-SUSFS-CPH2083.zip
+
+      - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Tatsumaki-KSU-Next-v1.1-CPH2083
-          path: Tatsumaki-KSU-Next-v1.1-CPH2083.zip
+          name: Tatsumaki-KSU-Next-SUSFS-CPH2083
+          path: Tatsumaki-KSU-Next-SUSFS-CPH2083.zip
+          if-no-files-found: warn
+          compression-level: 6
+          overwrite: false
+          include-hidden-files: false
