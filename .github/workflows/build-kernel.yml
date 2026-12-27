@@ -217,7 +217,7 @@ jobs:
           print("OK! touchpanel_common_driver.c DT2W resume fix applied")
           EOF
 
-      - name: Integrate KernelSU-Next (legacy + 4.9 compat + safe kernel_read/write + seccomp bypass)
+      - name: Integrate KernelSU-Next (legacy + 4.9 compat + native kernel_read/write + seccomp bypass)
         run: |
           if [ ! -f include/linux/overflow.h ]; then
             cat > include/linux/overflow.h << 'EOF'
@@ -263,10 +263,9 @@ jobs:
           print(f"OK: bypassed {n} data_app_magic check(s) in throne_tracker.c")
           EOF
 
-          # GLOBAL FIX FOR LINUX 4.9:
-          # Replace ALL kernel_read( and kernel_write( inside KernelSU-Next/kernel/,
-          # and also route direct vfs_read/vfs_write inside kernel_compat.c through safe wrappers
-          # that guarantee a non-NULL loff_t *pos (preventing NULL ppos crash in rw_verify_area).
+          # GLOBAL FIX FOR LINUX 4.9 (NO set_fs, NO vfs_read/vfs_write, NO ARM64 PAN 96000005):
+          # Route all kernel_read/kernel_write in KernelSU-Next/kernel/ to ksu_49_kernel_read/write
+          # which call Linux 4.9's OWN native kernel_read(fp, off, buf, count) & kernel_write(fp, buf, count, off).
           python3 - << 'EOF'
           import os, re
 
@@ -281,18 +280,22 @@ jobs:
                   txt = open(fp, "r", errors="replace").read()
                   new_txt, nr = re.subn(r'\bkernel_read\s*\(', 'ksu_49_kernel_read(', txt)
                   new_txt, nw = re.subn(r'\bkernel_write\s*\(', 'ksu_49_kernel_write(', new_txt)
-                  if "kernel_compat" in fn:
-                      new_txt, vr = re.subn(r'\bvfs_read\s*\(', 'ksu_49_kernel_read(', new_txt)
-                      new_txt, vw = re.subn(r'\bvfs_write\s*\(', 'ksu_49_kernel_write(', new_txt)
-                      if vr or vw:
-                          print(f"OK: {fp}: redirected vfs_read={vr}, vfs_write={vw} -> safe wrappers")
-                  if nr or nw or new_txt != txt:
+                  if nr or nw:
                       open(fp, "w").write(new_txt)
                       print(f"OK: {fp}: kernel_read={nr}, kernel_write={nw}")
                       total_r += nr
                       total_w += nw
           print(f"TOTAL REPLACED: kernel_read={total_r}, kernel_write={total_w}")
           assert total_r >= 3, f"Expected >=3 kernel_read replacements, got {total_r}"
+
+          kc = "KernelSU-Next/kernel/compat/kernel_compat.c"
+          if os.path.isfile(kc):
+              ktxt = open(kc, "r", errors="replace").read()
+              m = re.search(r'(ssize_t\s+ksu_kernel_write_compat\s*\([^)]*\)\s*\{.*?\n\})', ktxt, flags=re.S)
+              if m:
+                  print("=== ksu_kernel_write_compat (before build) ===")
+                  print(m.group(1))
+                  print("==============================================")
           EOF
 
           cat > KernelSU-Next/kernel/ksu_49_compat.h << 'EOF'
@@ -345,38 +348,36 @@ jobs:
           #if LINUX_VERSION_CODE < KERNEL_VERSION(4, 14, 0)
           static inline ssize_t ksu_49_kernel_read(struct file *fp, void *buf, size_t count, loff_t *pos)
           {
-              mm_segment_t old_fs;
-              loff_t local_pos;
-              ssize_t ret;
-              if (!fp || IS_ERR(fp) || !buf)
+              loff_t off;
+              int ret;
+              if (!fp || IS_ERR(fp) || !buf || (unsigned long)fp < TASK_SIZE || (unsigned long)buf < TASK_SIZE)
                   return -EINVAL;
-              local_pos = pos ? *pos : fp->f_pos;
-              old_fs = get_fs();
-              set_fs(KERNEL_DS);
-              ret = vfs_read(fp, (__force char __user *)buf, count, &local_pos);
-              set_fs(old_fs);
-              if (pos)
-                  *pos = local_pos;
-              else
-                  fp->f_pos = local_pos;
+              off = (pos && (unsigned long)pos >= TASK_SIZE) ? *pos : fp->f_pos;
+              ret = kernel_read(fp, off, (char *)buf, (unsigned long)count);
+              if (ret > 0) {
+                  off += ret;
+                  if (pos && (unsigned long)pos >= TASK_SIZE)
+                      *pos = off;
+                  else
+                      fp->f_pos = off;
+              }
               return ret;
           }
           static inline ssize_t ksu_49_kernel_write(struct file *fp, const void *buf, size_t count, loff_t *pos)
           {
-              mm_segment_t old_fs;
-              loff_t local_pos;
+              loff_t off;
               ssize_t ret;
-              if (!fp || IS_ERR(fp) || !buf)
+              if (!fp || IS_ERR(fp) || !buf || (unsigned long)fp < TASK_SIZE || (unsigned long)buf < TASK_SIZE)
                   return -EINVAL;
-              local_pos = pos ? *pos : fp->f_pos;
-              old_fs = get_fs();
-              set_fs(KERNEL_DS);
-              ret = vfs_write(fp, (__force const char __user *)buf, count, &local_pos);
-              set_fs(old_fs);
-              if (pos)
-                  *pos = local_pos;
-              else
-                  fp->f_pos = local_pos;
+              off = (pos && (unsigned long)pos >= TASK_SIZE) ? *pos : fp->f_pos;
+              ret = kernel_write(fp, (const char *)buf, count, off);
+              if (ret > 0) {
+                  off += ret;
+                  if (pos && (unsigned long)pos >= TASK_SIZE)
+                      *pos = off;
+                  else
+                      fp->f_pos = off;
+              }
               return ret;
           }
           #else
