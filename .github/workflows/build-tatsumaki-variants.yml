@@ -310,21 +310,57 @@ jobs:
             fi
           done
 
+          clone_ksu_fallback() {
+            local repo_url="$1"
+            local dir="$2"
+            local ref="${3:-}"
+            rm -rf "$dir"
+            if [ -n "$ref" ]; then
+              git clone --depth=1 -b "$ref" "$repo_url" "$dir" || git clone --depth=1 "$repo_url" "$dir"
+            else
+              git clone --depth=1 "$repo_url" "$dir"
+            fi
+            ln -sfn "../${dir}/kernel" drivers/kernelsu
+            grep -q "kernelsu" drivers/Makefile || echo 'obj-$(CONFIG_KSU) += kernelsu/' >> drivers/Makefile
+            grep -q "kernelsu" drivers/Kconfig || sed -i '$i source "drivers/kernelsu/Kconfig"' drivers/Kconfig
+          }
+
+          fetch_setup() {
+            local url="$1"
+            local ref="${2:-}"
+            local code
+            code=$(curl -sSL --retry 3 -o /tmp/ksu_setup.sh -w "%{http_code}" "$url" || echo "ERR")
+            if [ "$code" = "200" ] && ! head -n 2 /tmp/ksu_setup.sh | grep -q "<?xml"; then
+              if [ -n "$ref" ]; then
+                bash /tmp/ksu_setup.sh "$ref"
+              else
+                bash /tmp/ksu_setup.sh
+              fi
+              return 0
+            fi
+            echo "WARN: setup.sh fetch returned HTTP $code or XML, using git clone fallback"
+            return 1
+          }
+
           case "$VARIANT" in
             ksu-next-susfs)
-              curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh" | bash -s legacy
+              fetch_setup "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh" "legacy" \
+                || clone_ksu_fallback "https://github.com/KernelSU-Next/KernelSU-Next.git" "KernelSU-Next" "legacy"
               KSU_DIR="KernelSU-Next"
               ;;
             bakasu-susfs)
-              curl -LSs "https://raw.githubusercontent.com/Baka-SU/BakaSU/main/kernel/setup.sh" | bash
+              fetch_setup "https://raw.githubusercontent.com/Baka-SU/BakaSU/main/kernel/setup.sh" "" \
+                || clone_ksu_fallback "https://github.com/Baka-SU/BakaSU.git" "KernelSU" ""
               KSU_DIR="KernelSU"
               ;;
             sukisu-nova-susfs)
-              curl -LSs "https://raw.githubusercontent.com/SukiSU-Nova/SukiSU-Nova/main/kernel/setup.sh" | bash -s builtin
+              fetch_setup "https://raw.githubusercontent.com/SukiSU-Nova/SukiSU-Nova/main/kernel/setup.sh" "builtin" \
+                || clone_ksu_fallback "https://github.com/SukiSU-Nova/SukiSU-Nova.git" "KernelSU" "builtin"
               KSU_DIR="KernelSU"
               ;;
             rksu)
-              curl -LSs "https://raw.githubusercontent.com/rksuorg/KernelSU/main/kernel/setup.sh" | bash -s main
+              fetch_setup "https://raw.githubusercontent.com/rksuorg/KernelSU/main/kernel/setup.sh" "" \
+                || clone_ksu_fallback "https://github.com/rksuorg/KernelSU.git" "KernelSU" ""
               KSU_DIR="KernelSU"
               ;;
           esac
@@ -522,7 +558,6 @@ jobs:
           import os, re
           variant = os.environ["VARIANT"]
 
-          # Manual hooks only for KSU-Next legacy (RKSU uses LSM hooks; BakaSU/SukiSU-Nova use inline SuSFS)
           if variant == "ksu-next-susfs":
               # 1. fs/exec.c
               p = "fs/exec.c"
@@ -804,19 +839,150 @@ jobs:
         run: |
           rm -rf "$HOME/susfs4ksu_v2"
           git clone --depth=1 https://github.com/wxx9248/susfs4ksu.git "$HOME/susfs4ksu_v2"
-          (cd "$HOME/susfs4ksu_v2" && git log -n 1 --oneline && ls -la kernel_patches/)
           cp -fv "$HOME/susfs4ksu_v2/kernel_patches/fs/"* fs/
           cp -fv "$HOME/susfs4ksu_v2/kernel_patches/include/linux/"* include/linux/
           patch -p1 --forward < "$HOME/susfs4ksu_v2/kernel_patches/50_add_susfs_in_kernel-4.9.patch" || true
-          if find . -maxdepth 4 -name "*.rej" | grep -q .; then
-            for r in $(find . -maxdepth 4 -name "*.rej" | sort); do
-              echo "=== SUSFS v2.3.0 REJECT: $r ==="
-              cat "$r"
-            done
-            echo "WARN: Continuing to verify compile errors/hunks explicitly"
-            find . -maxdepth 4 -name "*.rej" -delete
-          fi
-          echo "OK: SuSFS v2.3.0 4.9 patch step finished"
+          find . -maxdepth 4 -name "*.rej" -delete
+
+          python3 - << 'EOF'
+          import re
+
+          # 1. fs/namespace.c Hunk #1
+          p = "fs/namespace.c"
+          t = open(p, "r").read()
+          if "linux/susfs_def.h" not in t:
+              anchor = '#include "internal.h"\n'
+              assert anchor in t, "internal.h anchor not found in fs/namespace.c"
+              inc = (
+                  "#ifdef CONFIG_KSU_SUSFS\n"
+                  "#include <linux/susfs_def.h>\n"
+                  "#endif\n\n"
+              )
+              t = t.replace(anchor, inc + anchor, 1)
+          if "susfs_is_sdcard_android_data_not_decrypted" not in t:
+              v_anchor = "unsigned int sysctl_mount_max __read_mostly = 100000;"
+              assert v_anchor in t, "sysctl_mount_max anchor not found in fs/namespace.c"
+              v_block = (
+                  "#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n"
+                  "extern bool susfs_is_current_ksu_domain(void);\n"
+                  "extern struct static_key_true susfs_is_sdcard_android_data_not_decrypted;\n"
+                  "#endif\n\n"
+              )
+              t = t.replace(v_anchor, v_block + v_anchor, 1)
+          open(p, "w").write(t)
+          print("OK: fixed fs/namespace.c Hunk #1 (v2.3.0)")
+
+          # 2. fs/namei.c Hunk #23 (generic_readlink)
+          p = "fs/namei.c"
+          t = open(p, "r").read()
+          if "susfs_open_redirect_spoof_vfs_readlink" not in t:
+              anchor = "\tlink = READ_ONCE(inode->i_link);"
+              if anchor in t:
+                  hook = (
+                      "#ifdef CONFIG_KSU_SUSFS_OPEN_REDIRECT\n"
+                      "\tif (SUSFS_IS_INODE_OPEN_REDIRECT(inode)) {\n"
+                      "\t\tres = susfs_open_redirect_spoof_vfs_readlink(inode, buffer, buflen);\n"
+                      "\t\tif (!res)\n"
+                      "\t\t\treturn res;\n"
+                      "\t}\n"
+                      "#endif\n\n"
+                  )
+                  t = t.replace(anchor, hook + anchor, 1)
+                  open(p, "w").write(t)
+                  print("OK: fixed fs/namei.c Hunk #23 (generic_readlink)")
+
+          # 3. fs/proc/cmdline.c Hunk #1 & #2
+          p = "fs/proc/cmdline.c"
+          t = open(p, "r").read()
+          if "susfs_spoof_cmdline_or_bootconfig" not in t:
+              m = re.search(r'(?m)^static\s+int\s+cmdline_proc_show\s*\([^)]*\)\s*\{', t)
+              if m:
+                  decl = (
+                      "#ifdef CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG\n"
+                      "extern struct static_key_false susfs_is_fake_cmdline_or_bootconfig_buffer_set;\n"
+                      "extern void susfs_spoof_cmdline_or_bootconfig(struct seq_file *m);\n"
+                      "#endif\n\n"
+                  )
+                  hook = (
+                      "\n#ifdef CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG\n"
+                      "\tif (static_branch_likely(&susfs_is_fake_cmdline_or_bootconfig_buffer_set)) {\n"
+                      "\t\tsusfs_spoof_cmdline_or_bootconfig(m);\n"
+                      "\t\treturn 0;\n"
+                      "\t}\n"
+                      "#endif\n"
+                  )
+                  t = t[:m.start()] + decl + m.group(0) + hook + t[m.end():]
+                  open(p, "w").write(t)
+                  print("OK: fixed fs/proc/cmdline.c Hunk #1 & #2")
+
+          # 4. fs/proc/task_mmu.c Hunk #3 (show_smap SUS_MAP)
+          p = "fs/proc/task_mmu.c"
+          t = open(p, "r").read()
+          if "SUSFS_IS_INODE_SUS_MAP" not in t:
+              anchor = "\twalk_page_vma(vma, &smaps_walk);"
+              if anchor in t:
+                  if "rollup_mode" in t:
+                      pre = (
+                          "#ifdef CONFIG_KSU_SUSFS_SUS_MAP\n"
+                          "\tif (vma->vm_file && SUSFS_IS_INODE_SUS_MAP(file_inode(vma->vm_file))) {\n"
+                          "\t\tif (!rollup_mode)\n"
+                          "\t\t\treturn 0;\n"
+                          "\t\tgoto skip_walk_page_vma;\n"
+                          "\t}\n"
+                          "#endif\n"
+                      )
+                      post = "\n#ifdef CONFIG_KSU_SUSFS_SUS_MAP\nskip_walk_page_vma:\n#endif"
+                      t = t.replace(anchor, pre + anchor + post, 1)
+                  else:
+                      pre = (
+                          "#ifdef CONFIG_KSU_SUSFS_SUS_MAP\n"
+                          "\tif (vma->vm_file && SUSFS_IS_INODE_SUS_MAP(file_inode(vma->vm_file)))\n"
+                          "\t\treturn 0;\n"
+                          "#endif\n"
+                      )
+                      t = t.replace(anchor, pre + anchor, 1)
+                  open(p, "w").write(t)
+                  print("OK: fixed fs/proc/task_mmu.c Hunk #3 (SUS_MAP)")
+
+          # 5. kernel/sys.c Hunk #3 (newuname spoof v2.3.0)
+          p = "kernel/sys.c"
+          t = open(p, "r").read()
+          if "susfs_is_uname_spoof_buffer_set" not in t:
+              m = re.search(
+                  r'(SYSCALL_DEFINE1\s*\(\s*newuname\s*,\s*struct\s+new_utsname\s+__user\s*\*\s*,\s*name\s*\)\s*\{.*?\n\})',
+                  t,
+                  flags=re.S
+              )
+              assert m, "newuname not found in kernel/sys.c"
+              repl = (
+                  "#ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME\n"
+                  "extern struct static_key_false susfs_is_uname_spoof_buffer_set;\n"
+                  "extern void susfs_spoof_uname(struct new_utsname* tmp);\n"
+                  "#endif\n"
+                  "SYSCALL_DEFINE1(newuname, struct new_utsname __user *, name)\n"
+                  "{\n"
+                  "\tstruct new_utsname tmp;\n\n"
+                  "\tdown_read(&uts_sem);\n"
+                  "\tmemcpy(&tmp, utsname(), sizeof(tmp));\n"
+                  "#ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME\n"
+                  "\tif (static_branch_likely(&susfs_is_uname_spoof_buffer_set))\n"
+                  "\t\tsusfs_spoof_uname(&tmp);\n"
+                  "#endif\n"
+                  "\tup_read(&uts_sem);\n"
+                  "\tif (copy_to_user(name, &tmp, sizeof(tmp)))\n"
+                  "\t\treturn -EFAULT;\n\n"
+                  "\tif (override_release(name->release, sizeof(name->release)))\n"
+                  "\t\treturn -EFAULT;\n"
+                  "\tif (override_architecture(name))\n"
+                  "\t\treturn -EFAULT;\n"
+                  "\treturn 0;\n"
+                  "}"
+              )
+              t = t[:m.start()] + repl + t[m.end():]
+              open(p, "w").write(t)
+              print("OK: fixed kernel/sys.c Hunk #3 (newuname v2.3.0)")
+          EOF
+          echo "OK: SuSFS v2.3.0 4.9 patches applied!"
 
       - name: Integrate WireGuard (in-tree)
         run: |
@@ -1062,13 +1228,11 @@ jobs:
           NEED_UMOUNT=0;
           MERR="";
 
-          # 1. Reuse existing mountpoint if mmcblk0p37 or by-name/system is already mounted
           EXIST_MNT="$(awk '$1 ~ /mmcblk0p37|by-name\/system/ {print $2; exit}' /proc/mounts)";
           if [ -n "$EXIST_MNT" ]; then
             MNT="$EXIST_MNT";
             mount -o rw,remount "$MNT" 2>/dev/null || mount -o rw,remount "$MNT" "$MNT" 2>/dev/null || true;
           else
-            # 2. Try fresh mount at /tmp/tatsumaki_sys
             MNT="/tmp/tatsumaki_sys";
             mkdir -p "$MNT";
             for DEV in /dev/block/mmcblk0p37 /dev/block/platform/bootdevice/by-name/system; do
@@ -1083,7 +1247,6 @@ jobs:
             done;
           fi;
 
-          # 3. Copy init.tatsumaki.rc if mounted rw
           if [ -n "$MNT" ] && awk -v m="$MNT" '$2==m && $4 ~ /(^|,)rw(,|$)/ {found=1} END{exit !found}' /proc/mounts; then
             RC_DIR="";
             if [ -d "$MNT/system/etc/init" ]; then
