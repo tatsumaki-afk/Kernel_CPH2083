@@ -1,4 +1,4 @@
-name: Build Tatsumaki-KSU-Next (CPH2083)
+name: Build Tatsumaki-KSU-Next v1.1 (CPH2083)
 
 on:
   workflow_dispatch:
@@ -263,9 +263,6 @@ jobs:
           print(f"OK: bypassed {n} data_app_magic check(s) in throne_tracker.c")
           EOF
 
-          # GLOBAL FIX FOR LINUX 4.9 (NO set_fs, NO vfs_read/vfs_write, NO ARM64 PAN 96000005):
-          # Route all kernel_read/kernel_write in KernelSU-Next/kernel/ to ksu_49_kernel_read/write
-          # which call Linux 4.9's OWN native kernel_read(fp, off, buf, count) & kernel_write(fp, buf, count, off).
           python3 - << 'EOF'
           import os, re
 
@@ -287,15 +284,6 @@ jobs:
                       total_w += nw
           print(f"TOTAL REPLACED: kernel_read={total_r}, kernel_write={total_w}")
           assert total_r >= 3, f"Expected >=3 kernel_read replacements, got {total_r}"
-
-          kc = "KernelSU-Next/kernel/compat/kernel_compat.c"
-          if os.path.isfile(kc):
-              ktxt = open(kc, "r", errors="replace").read()
-              m = re.search(r'(ssize_t\s+ksu_kernel_write_compat\s*\([^)]*\)\s*\{.*?\n\})', ktxt, flags=re.S)
-              if m:
-                  print("=== ksu_kernel_write_compat (before build) ===")
-                  print(m.group(1))
-                  print("==============================================")
           EOF
 
           cat > KernelSU-Next/kernel/ksu_49_compat.h << 'EOF'
@@ -570,6 +558,44 @@ jobs:
               print("OK: kernel/seccomp.c patched at call site")
           EOF
 
+      - name: Integrate SuSFS (kernel-4.9 + KernelSU_Action legacy patch)
+        run: |
+          git clone --depth=1 https://gitlab.com/simonpunk/susfs4ksu.git -b kernel-4.9 "$HOME/susfs4ksu"
+          git clone --depth=1 https://github.com/xiaoleGun/KernelSU_Action.git "$HOME/ksu_action"
+
+          echo "=== SUSFS VERSION CHECK ==="
+          grep -E "SUSFS_VERSION" "$HOME/susfs4ksu/kernel_patches/include/linux/susfs.h" || true
+          grep -nE "SUSFS_VERSION|1\.5\." "$HOME/ksu_action/patches/susfs/10_enable_susfs_for_ksu-legacy.patch" | head -n 10 || true
+
+          echo "=== COPY SUSFS FILES ==="
+          cp -fv "$HOME/susfs4ksu/kernel_patches/fs/"* fs/
+          cp -fv "$HOME/susfs4ksu/kernel_patches/include/linux/"* include/linux/
+
+          echo "=== APPLY KERNEL PATCH (PRINT ANY REJECTS) ==="
+          patch -p1 --forward < "$HOME/susfs4ksu/kernel_patches/50_add_susfs_in_kernel-4.9.patch" || true
+          if find . -name "*.rej" | grep -q .; then
+            for r in $(find . -name "*.rej" | sort); do
+              echo "=== KERNEL REJECT: $r ==="
+              cat "$r"
+            done
+            echo "ERROR: Kernel patch had rejects above — stopping so we can fix exact hunks."
+            exit 1
+          fi
+
+          echo "=== APPLY KSU-LEGACY SUSFS PATCH (PRINT ANY REJECTS) ==="
+          (cd KernelSU-Next && patch -p1 --forward < "$HOME/ksu_action/patches/susfs/10_enable_susfs_for_ksu-legacy.patch") || true
+          if find KernelSU-Next -name "*.rej" | grep -q .; then
+            for r in $(find KernelSU-Next -name "*.rej" | sort); do
+              echo "=== KSU REJECT: $r ==="
+              cat "$r"
+            done
+            echo "=== CONTEXT: KernelSU-Next/kernel/core/init.c (1-50) ==="
+            nl -ba KernelSU-Next/kernel/core/init.c | sed -n '1,50p'
+            echo "ERROR: KSU patch had rejects above — stopping so we can fix exact hunks."
+            exit 1
+          fi
+          echo "OK: SuSFS kernel + KSU patches applied cleanly!"
+
       - name: Integrate WireGuard (wireguard-linux-compat)
         run: |
           if [ ! -f net/wireguard/Kconfig ]; then
@@ -582,7 +608,7 @@ jobs:
             echo "OK: WireGuard already present"
           fi
 
-      - name: Apply safe Tatsumaki v1.0 kernel-source tuning defaults
+      - name: Apply safe Tatsumaki v1.1 kernel-source tuning defaults
         run: |
           python3 - << 'EOF'
           import re
@@ -616,6 +642,22 @@ jobs:
             --enable CONFIG_KSU \
             --disable CONFIG_KSU_DEBUG \
             --disable CONFIG_KSU_KPROBE_HOOKS \
+            --enable CONFIG_KSU_SUSFS \
+            --enable CONFIG_KSU_SUSFS_HAS_MAGIC_MOUNT \
+            --enable CONFIG_KSU_SUSFS_SUS_PATH \
+            --enable CONFIG_KSU_SUSFS_SUS_MOUNT \
+            --enable CONFIG_KSU_SUSFS_AUTO_ADD_SUS_KSU_DEFAULT_MOUNT \
+            --enable CONFIG_KSU_SUSFS_AUTO_ADD_SUS_BIND_MOUNT \
+            --enable CONFIG_KSU_SUSFS_SUS_KSTAT \
+            --enable CONFIG_KSU_SUSFS_SUS_OVERLAYFS \
+            --enable CONFIG_KSU_SUSFS_TRY_UMOUNT \
+            --enable CONFIG_KSU_SUSFS_AUTO_ADD_TRY_UMOUNT_FOR_BIND_MOUNT \
+            --enable CONFIG_KSU_SUSFS_SPOOF_UNAME \
+            --enable CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS \
+            --enable CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG \
+            --enable CONFIG_KSU_SUSFS_OPEN_REDIRECT \
+            --disable CONFIG_KSU_SUSFS_ENABLE_LOG \
+            --disable CONFIG_KSU_SUSFS_SUS_SU \
             --enable CONFIG_MODVERSIONS \
             --enable CONFIG_MODULE_FORCE_LOAD \
             --set-str CONFIG_LOCALVERSION "-Tatsumaki" \
@@ -664,7 +706,7 @@ jobs:
             CROSS_COMPILE=aarch64-linux-android- \
             olddefconfig
           echo "=== FINAL CONFIG CHECK ==="
-          grep -E "CONFIG_LOCALVERSION=|CONFIG_KSU|CONFIG_MODVERSIONS|CONFIG_MODULE_FORCE_LOAD|CONFIG_WIREGUARD|CONFIG_CPU_FREQ_GOV_SCHEDUTIL|CONFIG_TCP_CONG_BBR|CONFIG_DEFAULT_TCP_CONG|CONFIG_NET_SCH_FQ|CONFIG_CRYPTO_LZ4|CONFIG_CRYPTO_ZSTD|CONFIG_DEFAULT_DEADLINE|CONFIG_NTFS_FS|CONFIG_EXFAT_FS|CONFIG_USB_RTL8152" out/.config || true
+          grep -E "CONFIG_LOCALVERSION=|CONFIG_KSU|CONFIG_MODVERSIONS|CONFIG_MODULE_FORCE_LOAD|CONFIG_WIREGUARD|CONFIG_CPU_FREQ_GOV_|CONFIG_TCP_CONG_BBR|CONFIG_DEFAULT_TCP_CONG|CONFIG_NET_SCH_FQ|CONFIG_CRYPTO_LZ4|CONFIG_CRYPTO_ZSTD|CONFIG_NTFS_FS|CONFIG_EXFAT_FS|CONFIG_USB_RTL8152" out/.config || true
           grep -q "^CONFIG_KSU=y" out/.config
           grep -q "^CONFIG_MODVERSIONS=y" out/.config
           grep -q "^CONFIG_MODULE_FORCE_LOAD=y" out/.config
@@ -679,13 +721,15 @@ jobs:
             CROSS_COMPILE=aarch64-linux-android- \
             Image.gz-dtb
 
-      - name: Package AnyKernel3 ZIP (boot + /system/etc/init/init.tatsumaki.rc, zero touch /vendor)
+      - name: Package AnyKernel3 ZIP (boot + verified /system/etc/init/init.tatsumaki.rc, zero touch /vendor)
         run: |
           git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git ak3
           rm -rf ak3/.git ak3/modules ak3/patch ak3/ramdisk
           cp out/arch/arm64/boot/Image.gz-dtb ak3/Image.gz-dtb
           cat > ak3/init.tatsumaki.rc << 'EOF'
           on property:sys.boot_completed=1
+              write /sys/devices/system/cpu/cpufreq/policy0/scaling_governor schedplus
+              write /sys/devices/system/cpu/cpufreq/policy4/scaling_governor schedplus
               write /proc/sys/vm/page-cluster 0
               write /proc/sys/vm/swappiness 100
               write /proc/sys/vm/vfs_cache_pressure 100
@@ -693,11 +737,10 @@ jobs:
               write /proc/sys/vm/dirty_background_ratio 5
               write /sys/block/mmcblk0/queue/scheduler deadline
               write /sys/block/mmcblk0/queue/read_ahead_kb 256
-              write /sys/block/dm-0/queue/read_ahead_kb 256
-              write /sys/block/dm-1/queue/read_ahead_kb 256
-              write /sys/block/dm-2/queue/read_ahead_kb 256
               write /sys/block/mmcblk0/queue/iostats 0
               write /sys/block/mmcblk0/queue/add_random 0
+              write /sys/block/zram0/queue/iostats 0
+              write /sys/block/zram0/queue/add_random 0
               write /proc/sys/net/core/default_qdisc fq
               write /proc/sys/net/ipv4/tcp_congestion_control bbr
               write /proc/sys/net/ipv4/tcp_fastopen 3
@@ -706,7 +749,7 @@ jobs:
           ### AnyKernel3 Ramdisk Mod Script
           ## osm0sis @ xda-developers
           properties() { '
-          kernel.string=Tatsumaki-KSU-Next v1.0 for Oppo A12 (CPH2083/OP4BFB)
+          kernel.string=Tatsumaki-KSU-Next v1.1 (SuSFS) for Oppo A12 (CPH2083/OP4BFB)
           do.devicecheck=0
           do.modules=0
           do.systemless=0
@@ -729,30 +772,38 @@ jobs:
           split_boot;
           flash_boot;
 
-          # Optional /system/etc/init/init.tatsumaki.rc (ZERO touch /vendor)
-          SYS_MNT="";
-          SYS_DEV="/dev/block/mmcblk0p37";
-          if [ -d /system_root/system/etc/init ]; then
-            mount -o rw,remount /system_root 2>/dev/null || mount -o rw "$SYS_DEV" /system_root 2>/dev/null;
-            [ -w /system_root/system/etc/init ] && SYS_MNT="/system_root/system/etc/init";
-          elif [ -d /system/etc/init ]; then
-            mount -o rw,remount /system 2>/dev/null || mount -o rw "$SYS_DEV" /system 2>/dev/null;
-            [ -w /system/etc/init ] && SYS_MNT="/system/etc/init";
-          fi;
-          if [ -n "$SYS_MNT" ]; then
-            cp -f "$home/init.tatsumaki.rc" "$SYS_MNT/init.tatsumaki.rc";
-            chmod 0644 "$SYS_MNT/init.tatsumaki.rc";
-            chcon u:object_r:system_file:s0 "$SYS_MNT/init.tatsumaki.rc" 2>/dev/null || true;
-            ui_print "Installed $SYS_MNT/init.tatsumaki.rc";
+          # Verified /system/etc/init/init.tatsumaki.rc install (ZERO touch /vendor)
+          umount /system_root 2>/dev/null;
+          umount /system 2>/dev/null;
+          umount /tmp/tatsu_sys 2>/dev/null;
+          mkdir -p /tmp/tatsu_sys;
+          if mount -t ext4 -o rw /dev/block/mmcblk0p37 /tmp/tatsu_sys 2>/dev/null && grep -q " /tmp/tatsu_sys " /proc/mounts; then
+            TARGET="";
+            [ -d /tmp/tatsu_sys/system/etc/init ] && TARGET="/tmp/tatsu_sys/system/etc/init";
+            [ -z "$TARGET" ] && [ -d /tmp/tatsu_sys/etc/init ] && TARGET="/tmp/tatsu_sys/etc/init";
+            if [ -n "$TARGET" ]; then
+              cp -f "$home/init.tatsumaki.rc" "$TARGET/init.tatsumaki.rc";
+              chmod 0644 "$TARGET/init.tatsumaki.rc";
+              chcon u:object_r:system_file:s0 "$TARGET/init.tatsumaki.rc" 2>/dev/null || true;
+              sync;
+              if [ -s "$TARGET/init.tatsumaki.rc" ]; then
+                ui_print "OK: Installed $TARGET/init.tatsumaki.rc";
+              else
+                ui_print "WARN: Copy init.tatsumaki.rc failed";
+              fi;
+            else
+              ui_print "WARN: etc/init not found in /dev/block/mmcblk0p37";
+            fi;
+            umount /tmp/tatsu_sys 2>/dev/null;
           else
-            ui_print "WARN: /system/etc/init not writable, skipped init.tatsumaki.rc (kernel defaults still active)";
+            ui_print "WARN: /dev/block/mmcblk0p37 could not mount rw, skipped init.tatsumaki.rc";
           fi;
           EOF
-          cd ak3 && zip -r9 ../Tatsumaki-KSU-Next-v1.0-CPH2083.zip * -x .git README.md '*placeholder'
-          ls -lh ../Tatsumaki-KSU-Next-v1.0-CPH2083.zip
+          cd ak3 && zip -r9 ../Tatsumaki-KSU-Next-v1.1-CPH2083.zip * -x .git README.md '*placeholder'
+          ls -lh ../Tatsumaki-KSU-Next-v1.1-CPH2083.zip
 
       - name: Upload Kernel Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Tatsumaki-KSU-Next-v1.0-CPH2083
-          path: Tatsumaki-KSU-Next-v1.0-CPH2083.zip
+          name: Tatsumaki-KSU-Next-v1.1-CPH2083
+          path: Tatsumaki-KSU-Next-v1.1-CPH2083.zip
