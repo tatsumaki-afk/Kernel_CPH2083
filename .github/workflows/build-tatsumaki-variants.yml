@@ -1035,23 +1035,55 @@ jobs:
               open(def_h, "w").write(dt)
               print("OK: added v2.4.0 CMD macros to susfs_def.h:", add_def)
 
+          # Stub missing SELinux hiding symbols wherever declared (include/linux/ or KernelSU/kernel/)
+          sf_path = "fs/susfs.c"
+          sf_txt = open(sf_path, "r").read() if os.path.isfile(sf_path) else ""
+          stub_targets = ("susfs_add_sus_type", "susfs_add_sus_avd_allowed_by_type")
+          stub_counts = {fn: 0 for fn in stub_targets}
+
+          for fn in stub_targets:
+              if re.search(rf'\b{fn}\s*\([^;]*\)\s*\{{', sf_txt):
+                  print(f"INFO: {fn} already defined in {sf_path}")
+                  continue
+              def _stub(m):
+                  ret_type = m.group(1).strip()
+                  sig = m.group(2).strip()
+                  body = "{}" if ret_type == "void" else "{ return 0; }"
+                  return f"static inline {ret_type} {sig} {body}"
+
+              for root_dir in ("include/linux", "KernelSU/kernel"):
+                  if not os.path.isdir(root_dir):
+                      continue
+                  for dirpath, _, filenames in os.walk(root_dir):
+                      for f in filenames:
+                          if not f.endswith((".c", ".h")):
+                              continue
+                          fp = os.path.join(dirpath, f)
+                          txt = open(fp, "r", errors="replace").read()
+                          if fn not in txt:
+                              continue
+                          new_txt, n = re.subn(
+                              rf'(?m)^[ \t]*(?:extern[ \t]+)?(void|int|bool|long|ssize_t)[ \t]+({fn}\s*\([^;]*\))[ \t]*;',
+                              _stub,
+                              txt,
+                          )
+                          if n:
+                              open(fp, "w").write(new_txt)
+                              stub_counts[fn] += n
+                              print(f"OK: stubbed {n} decl(s) of {fn} in {fp}")
+
+          # Fallback weak linker stub in fs/susfs.c if no extern decl was matched
+          weak_lines = []
+          for fn in stub_targets:
+              if stub_counts[fn] == 0 and not re.search(rf'\b{fn}\s*\([^;]*\)\s*\{{', sf_txt):
+                  weak_lines.append(f"__attribute__((weak)) void {fn}(void) {{}}")
+          if weak_lines and os.path.isfile(sf_path):
+              sf_txt = sf_txt + "\n/* v2.4.0 weak linker fallback for 4.9 port */\n" + "\n".join(weak_lines) + "\n"
+              open(sf_path, "w").write(sf_txt)
+              print("OK: added weak fallback stub(s) to fs/susfs.c:", weak_lines)
+
           sus_h = "include/linux/susfs.h"
           st = open(sus_h, "r").read()
-          sf_txt = open("fs/susfs.c", "r").read() if os.path.isfile("fs/susfs.c") else ""
-          for fn in ("susfs_add_sus_type", "susfs_add_sus_avd_allowed_by_type"):
-              if not re.search(rf'\b{fn}\s*\([^;]*\)\s*\{{', sf_txt):
-                  def _stub(m):
-                      ret_type = m.group(1).strip()
-                      sig = m.group(2).strip()
-                      body = "{}" if ret_type == "void" else "{ return 0; }"
-                      return f"static inline {ret_type} {sig} {body}"
-                  st, n = re.subn(
-                      rf'(?m)^[ \t]*(?:extern[ \t]+)?(void|int|bool|long|ssize_t)[ \t]+({fn}\s*\([^;]*\))[ \t]*;',
-                      _stub,
-                      st,
-                  )
-                  print(f"OK: stubbed {n} missing decl(s) of {fn} in susfs.h")
-
           add_fn = []
           if "susfs_parse_priority_app_strings" not in st:
               add_fn.append("static inline void susfs_parse_priority_app_strings(void) {}")
@@ -1067,8 +1099,8 @@ jobs:
               assert idx != -1, "#endif not found in susfs.h"
               block = "\n/* v2.4.0 UID filter compat stubs for 4.9 port */\n" + "\n".join(add_fn) + "\n\n"
               st = st[:idx] + block + st[idx:]
+              open(sus_h, "w").write(st)
               print("OK: added v2.4.0 compat stubs to susfs.h")
-          open(sus_h, "w").write(st)
           EOF
           echo "OK: SuSFS v2.3.0 4.9 patches + v2.4.0 compat applied!"
 
