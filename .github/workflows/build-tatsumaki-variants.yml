@@ -845,7 +845,7 @@ jobs:
           find . -maxdepth 4 -name "*.rej" -delete
 
           python3 - << 'EOF'
-          import re
+          import os, re
 
           # 1. fs/namespace.c Hunk #1
           p = "fs/namespace.c"
@@ -1005,7 +1005,7 @@ jobs:
               open(p, "w").write(t)
               print("OK: fixed kernel/sys.c Hunk #3 (newuname v2.3.0)")
 
-          # 6. SuSFS v2.4.0 UID filter compat stubs for BakaSU & SukiSU-Nova (builtin)
+          # 6. SuSFS v2.4.0 UID filter compat stubs + missing SELinux hiding stubs for BakaSU / SukiSU-Nova
           def_h = "include/linux/susfs_def.h"
           dt = open(def_h, "r").read()
           used_hex = set(h.lower() for h in re.findall(r'0x555[0-9a-fA-F]+', dt))
@@ -1037,6 +1037,21 @@ jobs:
 
           sus_h = "include/linux/susfs.h"
           st = open(sus_h, "r").read()
+          sf_txt = open("fs/susfs.c", "r").read() if os.path.isfile("fs/susfs.c") else ""
+          for fn in ("susfs_add_sus_type", "susfs_add_sus_avd_allowed_by_type"):
+              if not re.search(rf'\b{fn}\s*\([^;]*\)\s*\{{', sf_txt):
+                  def _stub(m):
+                      ret_type = m.group(1).strip()
+                      sig = m.group(2).strip()
+                      body = "{}" if ret_type == "void" else "{ return 0; }"
+                      return f"static inline {ret_type} {sig} {body}"
+                  st, n = re.subn(
+                      rf'(?m)^[ \t]*(?:extern[ \t]+)?(void|int|bool|long|ssize_t)[ \t]+({fn}\s*\([^;]*\))[ \t]*;',
+                      _stub,
+                      st,
+                  )
+                  print(f"OK: stubbed {n} missing decl(s) of {fn} in susfs.h")
+
           add_fn = []
           if "susfs_parse_priority_app_strings" not in st:
               add_fn.append("static inline void susfs_parse_priority_app_strings(void) {}")
@@ -1052,8 +1067,8 @@ jobs:
               assert idx != -1, "#endif not found in susfs.h"
               block = "\n/* v2.4.0 UID filter compat stubs for 4.9 port */\n" + "\n".join(add_fn) + "\n\n"
               st = st[:idx] + block + st[idx:]
-              open(sus_h, "w").write(st)
               print("OK: added v2.4.0 compat stubs to susfs.h")
+          open(sus_h, "w").write(st)
           EOF
           echo "OK: SuSFS v2.3.0 4.9 patches + v2.4.0 compat applied!"
 
