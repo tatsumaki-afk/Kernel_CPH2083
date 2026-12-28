@@ -859,7 +859,7 @@ jobs:
                   "#endif\n\n"
               )
               t = t.replace(anchor, inc + anchor, 1)
-          if "susfs_is_sdcard_android_data_not_decrypted" not in t:
+          if "extern struct static_key_true susfs_is_sdcard_android_data_not_decrypted;" not in t:
               v_anchor = "unsigned int sysctl_mount_max __read_mostly = 100000;"
               assert v_anchor in t, "sysctl_mount_max anchor not found in fs/namespace.c"
               v_block = (
