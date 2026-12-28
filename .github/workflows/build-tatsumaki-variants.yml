@@ -915,9 +915,32 @@ jobs:
                   open(p, "w").write(t)
                   print("OK: fixed fs/proc/cmdline.c Hunk #1 & #2")
 
-          # 4. fs/proc/task_mmu.c Hunk #3 (show_smap SUS_MAP)
+          # 4. fs/proc/task_mmu.c: show_vma_header_prefix backport (4.9) + Hunk #3 (SUS_MAP)
           p = "fs/proc/task_mmu.c"
           t = open(p, "r").read()
+          if "static void show_vma_header_prefix(" not in t:
+              m = re.search(r'(?m)^static\s+void\s+show_map_vma\s*\(', t)
+              assert m, "show_map_vma not found in fs/proc/task_mmu.c"
+              helper = (
+                  "static void show_vma_header_prefix(struct seq_file *m,\n"
+                  "\t\t\t\t   unsigned long start, unsigned long end,\n"
+                  "\t\t\t\t   vm_flags_t flags, unsigned long long pgoff,\n"
+                  "\t\t\t\t   dev_t dev, unsigned long ino)\n"
+                  "{\n"
+                  "\tseq_setwidth(m, 25 + sizeof(void *) * 6 - 1);\n"
+                  "\tseq_printf(m, \"%08lx-%08lx %c%c%c%c %08llx %02x:%02x %lu \",\n"
+                  "\t\t   start, end,\n"
+                  "\t\t   flags & VM_READ ? 'r' : '-',\n"
+                  "\t\t   flags & VM_WRITE ? 'w' : '-',\n"
+                  "\t\t   flags & VM_EXEC ? 'x' : '-',\n"
+                  "\t\t   flags & VM_MAYSHARE ? 's' : 'p',\n"
+                  "\t\t   pgoff,\n"
+                  "\t\t   MAJOR(dev), MINOR(dev), ino);\n"
+                  "}\n\n"
+              )
+              t = t[:m.start()] + helper + t[m.start():]
+              print("OK: backported show_vma_header_prefix() for 4.9 in fs/proc/task_mmu.c")
+
           if "SUSFS_IS_INODE_SUS_MAP" not in t:
               anchor = "\twalk_page_vma(vma, &smaps_walk);"
               if anchor in t:
@@ -941,8 +964,8 @@ jobs:
                           "#endif\n"
                       )
                       t = t.replace(anchor, pre + anchor, 1)
-                  open(p, "w").write(t)
                   print("OK: fixed fs/proc/task_mmu.c Hunk #3 (SUS_MAP)")
+          open(p, "w").write(t)
 
           # 5. kernel/sys.c Hunk #3 (newuname spoof v2.3.0)
           p = "kernel/sys.c"
@@ -981,8 +1004,58 @@ jobs:
               t = t[:m.start()] + repl + t[m.end():]
               open(p, "w").write(t)
               print("OK: fixed kernel/sys.c Hunk #3 (newuname v2.3.0)")
+
+          # 6. SuSFS v2.4.0 UID filter compat stubs for BakaSU & SukiSU-Nova (builtin)
+          def_h = "include/linux/susfs_def.h"
+          dt = open(def_h, "r").read()
+          used_hex = set(h.lower() for h in re.findall(r'0x555[0-9a-fA-F]+', dt))
+          def pick_cmd(preferred, fallback):
+              if preferred.lower() not in used_hex:
+                  used_hex.add(preferred.lower())
+                  return preferred
+              for cand in fallback:
+                  if cand.lower() not in used_hex:
+                      used_hex.add(cand.lower())
+                      return cand
+              raise RuntimeError("No free CMD_SUSFS hex ID")
+
+          add_def = []
+          if "CMD_SUSFS_SET_SUS_PATH_UID_FILTER" not in dt:
+              cid = pick_cmd("0x55554", ["0x555f1", "0x555e1", "0x555d1"])
+              add_def.append(f"#define CMD_SUSFS_SET_SUS_PATH_UID_FILTER {cid}")
+          if "CMD_SUSFS_SET_PRIORITY_UID_FILTER" not in dt:
+              cid = pick_cmd("0x55555", ["0x555f2", "0x555e2", "0x555d2"])
+              add_def.append(f"#define CMD_SUSFS_SET_PRIORITY_UID_FILTER {cid}")
+          if add_def:
+              marker = "#endif"
+              idx = dt.rfind(marker)
+              assert idx != -1, "#endif not found in susfs_def.h"
+              block = "\n/* v2.4.0 UID filter compat for BakaSU / SukiSU-Nova */\n" + "\n".join(add_def) + "\n\n"
+              dt = dt[:idx] + block + dt[idx:]
+              open(def_h, "w").write(dt)
+              print("OK: added v2.4.0 CMD macros to susfs_def.h:", add_def)
+
+          sus_h = "include/linux/susfs.h"
+          st = open(sus_h, "r").read()
+          add_fn = []
+          if "susfs_parse_priority_app_strings" not in st:
+              add_fn.append("static inline void susfs_parse_priority_app_strings(void) {}")
+          if "susfs_parse_sus_path_app_strings" not in st:
+              add_fn.append("static inline void susfs_parse_sus_path_app_strings(void) {}")
+          if "susfs_set_priority_uid_filter" not in st:
+              add_fn.append("static inline int susfs_set_priority_uid_filter(void __user *user_info) { (void)user_info; return 0; }")
+          if "susfs_set_sus_path_uid_filter" not in st:
+              add_fn.append("static inline int susfs_set_sus_path_uid_filter(void __user *user_info) { (void)user_info; return 0; }")
+          if add_fn:
+              marker = "#endif"
+              idx = st.rfind(marker)
+              assert idx != -1, "#endif not found in susfs.h"
+              block = "\n/* v2.4.0 UID filter compat stubs for 4.9 port */\n" + "\n".join(add_fn) + "\n\n"
+              st = st[:idx] + block + st[idx:]
+              open(sus_h, "w").write(st)
+              print("OK: added v2.4.0 compat stubs to susfs.h")
           EOF
-          echo "OK: SuSFS v2.3.0 4.9 patches applied!"
+          echo "OK: SuSFS v2.3.0 4.9 patches + v2.4.0 compat applied!"
 
       - name: Integrate WireGuard (in-tree)
         run: |
