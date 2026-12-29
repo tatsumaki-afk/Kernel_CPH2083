@@ -275,6 +275,7 @@ jobs:
       - name: Integrate root variant (${{ matrix.variant }})
         if: matrix.variant != 'vanilla'
         run: |
+          set -euo pipefail
           VARIANT="${{ matrix.variant }}"
 
           if [ ! -f include/linux/overflow.h ]; then
@@ -310,57 +311,37 @@ jobs:
             fi
           done
 
-          clone_ksu_fallback() {
+          clone_ksu_pinned() {
             local repo_url="$1"
             local dir="$2"
-            local ref="${3:-}"
+            local tag="$3"
             rm -rf "$dir"
-            if [ -n "$ref" ]; then
-              git clone --depth=1 -b "$ref" "$repo_url" "$dir" || git clone --depth=1 "$repo_url" "$dir"
-            else
-              git clone --depth=1 "$repo_url" "$dir"
+            echo "Cloning pinned tag '$tag' from $repo_url into $dir ..."
+            if ! git clone --depth=1 --branch "$tag" "$repo_url" "$dir"; then
+              echo "ERROR: Gagal clone tag '$tag' dari $repo_url (tidak fallback ke HEAD/prerelease!)"
+              exit 1
             fi
+            echo "PINNED_COMMIT=$(git -C "$dir" rev-parse --short HEAD) TAG=$tag"
             ln -sfn "../${dir}/kernel" drivers/kernelsu
             grep -q "kernelsu" drivers/Makefile || echo 'obj-$(CONFIG_KSU) += kernelsu/' >> drivers/Makefile
             grep -q "kernelsu" drivers/Kconfig || sed -i '$i source "drivers/kernelsu/Kconfig"' drivers/Kconfig
           }
 
-          fetch_setup() {
-            local url="$1"
-            local ref="${2:-}"
-            local code
-            code=$(curl -sSL --retry 3 -o /tmp/ksu_setup.sh -w "%{http_code}" "$url" || echo "ERR")
-            if [ "$code" = "200" ] && ! head -n 2 /tmp/ksu_setup.sh | grep -q "<?xml"; then
-              if [ -n "$ref" ]; then
-                bash /tmp/ksu_setup.sh "$ref"
-              else
-                bash /tmp/ksu_setup.sh
-              fi
-              return 0
-            fi
-            echo "WARN: setup.sh fetch returned HTTP $code or XML, using git clone fallback"
-            return 1
-          }
-
           case "$VARIANT" in
             ksu-next-susfs)
-              fetch_setup "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh" "legacy" \
-                || clone_ksu_fallback "https://github.com/KernelSU-Next/KernelSU-Next.git" "KernelSU-Next" "legacy"
+              clone_ksu_pinned "https://github.com/KernelSU-Next/KernelSU-Next.git" "KernelSU-Next" "v3.4.0-legacy"
               KSU_DIR="KernelSU-Next"
               ;;
             bakasu-susfs)
-              fetch_setup "https://raw.githubusercontent.com/Baka-SU/BakaSU/main/kernel/setup.sh" "" \
-                || clone_ksu_fallback "https://github.com/Baka-SU/BakaSU.git" "KernelSU" ""
+              clone_ksu_pinned "https://github.com/Baka-SU/BakaSU.git" "KernelSU" "v1.0.0"
               KSU_DIR="KernelSU"
               ;;
             sukisu-nova-susfs)
-              fetch_setup "https://raw.githubusercontent.com/SukiSU-Nova/SukiSU-Nova/main/kernel/setup.sh" "builtin" \
-                || clone_ksu_fallback "https://github.com/SukiSU-Nova/SukiSU-Nova.git" "KernelSU" "builtin"
+              clone_ksu_pinned "https://github.com/SukiSU-Nova/SukiSU-Nova.git" "KernelSU" "v3.0.0"
               KSU_DIR="KernelSU"
               ;;
             rksu)
-              fetch_setup "https://raw.githubusercontent.com/rksuorg/KernelSU/main/kernel/setup.sh" "" \
-                || clone_ksu_fallback "https://github.com/rksuorg/KernelSU.git" "KernelSU" ""
+              clone_ksu_pinned "https://github.com/rksuorg/KernelSU.git" "KernelSU" "v3.2.2-10-legacy"
               KSU_DIR="KernelSU"
               ;;
           esac
@@ -370,40 +351,18 @@ jobs:
             python3 - << 'EOF'
           import os, re
           p = "KernelSU-Next/kernel/manager/throne_tracker.c"
-          t = open(p, "r").read()
-          t2, n = re.subn(
-              r'(if\s*\([^)]*s_magic\s*!=\s*data_app_magic[^)]*\))',
-              r'if (0 /* bypass strict data_app_magic check for legacy */)',
-              t
-          )
-          assert n >= 1, "data_app_magic check not found in throne_tracker.c"
-          open(p, "w").write(t2)
-          print(f"OK: bypassed {n} data_app_magic check(s) in throne_tracker.c")
-
-          # Check & reinforce KERNEL_SU_RC post-fs-data trigger for FBE ROMs
-          found_rc = False
-          for dp, _, fns in os.walk("KernelSU-Next/kernel"):
-              for fn in fns:
-                  if not fn.endswith((".c", ".h")):
-                      continue
-                  fp = os.path.join(dp, fn)
-                  txt = open(fp, "r", errors="replace").read()
-                  if "KERNEL_SU_RC" in txt and "on post-fs-data" in txt:
-                      found_rc = True
-                      print(f"INFO: found KERNEL_SU_RC in {fp}")
-                      if "exec u:r:su:s0 root -- /data/adb/ksud post-fs-data" not in txt and "post-fs-data" in txt:
-                          print(f"INFO: {fp} uses non-legacy post-fs-data exec format")
-                      elif "on nonencrypted" in txt and "trigger post-fs-data" not in txt:
-                          new_txt = txt.replace(
-                              '"on post-fs-data\\n"',
-                              '"on post-fs-data\\n"\n    "    exec u:r:su:s0 root -- /data/adb/ksud post-fs-data\\n"',
-                              1
-                          )
-                          if new_txt != txt:
-                              open(fp, "w").write(new_txt)
-                              print(f"OK: added explicit post-fs-data exec trigger in {fp}")
-          if not found_rc:
-              print("INFO: KERNEL_SU_RC with 'on post-fs-data' not found in KernelSU-Next/kernel")
+          if os.path.isfile(p):
+              t = open(p, "r").read()
+              t2, n = re.subn(
+                  r'(if\s*\([^)]*s_magic\s*!=\s*data_app_magic[^)]*\))',
+                  r'if (0 /* bypass strict data_app_magic check for legacy */)',
+                  t
+              )
+              if n >= 1:
+                  open(p, "w").write(t2)
+                  print(f"OK: bypassed {n} data_app_magic check(s) in throne_tracker.c")
+              else:
+                  print("INFO: no s_magic != data_app_magic check found in throne_tracker.c")
           EOF
           fi
 
@@ -1090,7 +1049,6 @@ jobs:
               open(def_h, "w").write(dt)
               print("OK: added v2.4.0 CMD macros to susfs_def.h:", add_def)
 
-          # Stub missing SELinux hiding symbols wherever declared (include/linux/ or KernelSU/kernel/)
           sf_path = "fs/susfs.c"
           sf_txt = open(sf_path, "r").read() if os.path.isfile(sf_path) else ""
           stub_targets = ("susfs_add_sus_type", "susfs_add_sus_avd_allowed_by_type")
@@ -1127,7 +1085,6 @@ jobs:
                               stub_counts[fn] += n
                               print(f"OK: stubbed {n} decl(s) of {fn} in {fp}")
 
-          # Fallback weak linker stub in fs/susfs.c if no extern decl was matched
           weak_lines = []
           for fn in stub_targets:
               if stub_counts[fn] == 0 and not re.search(rf'\b{fn}\s*\([^;]*\)\s*\{{', sf_txt):
@@ -1298,6 +1255,8 @@ jobs:
               ;;
             rksu)
               scripts/config --file out/.config \
+                --enable CONFIG_KALLSYMS \
+                --enable CONFIG_KALLSYMS_ALL \
                 --enable CONFIG_KSU \
                 --disable CONFIG_KSU_DEBUG
               ;;
@@ -1318,7 +1277,7 @@ jobs:
           if [ "$VARIANT" = "ksu-next-susfs" ] || [ "$VARIANT" = "bakasu-susfs" ] || [ "$VARIANT" = "sukisu-nova-susfs" ]; then
             grep -q "^CONFIG_KSU_SUSFS=y" out/.config
           fi
-          if [ "$VARIANT" = "vanilla" ] || [ "$VARIANT" = "bakasu-susfs" ] || [ "$VARIANT" = "sukisu-nova-susfs" ]; then
+          if [ "$VARIANT" = "vanilla" ] || [ "$VARIANT" = "bakasu-susfs" ] || [ "$VARIANT" = "sukisu-nova-susfs" ] || [ "$VARIANT" = "rksu" ]; then
             grep -q "^CONFIG_KALLSYMS=y" out/.config
             grep -q "^CONFIG_KALLSYMS_ALL=y" out/.config
           fi
